@@ -1,4 +1,5 @@
 const assert = require('assert');
+const nodeCrypto = require('crypto');
 process.env.HIGHLIGHT_SIGNING_SECRET = 'test-only-highlight-secret';
 const fake = require('./fake-supabase');
 const supabasePath = require.resolve('../supabase');
@@ -42,7 +43,7 @@ function makeHighlight(requestId='hl_123456789abc') {
     makeInteraction('typing-stop',{eventId:'ev-typing-stop',positionSeconds:2540}),
     makeInteraction('seek',{eventId:'ev-seek',fromSeconds:2539,toSeconds:2546,positionSeconds:2546})
   ];
-  return { requestId, title:'The Red Wedding', note:'', createdBy:'member-a', createdByName:'Alex', captureMode:'historical', createdAt:Date.now(), media:{mediaId:'got-s3e9',title:'Game of Thrones',platform:'netflix',season:3,episode:9,sourceUrl:'https://www.netflix.com/title/123'}, segments:[{mediaId:'got-s3e9',startSeconds:2536,endSeconds:2560,startedAt:message.sentAt,endedAt:message.sentAt+24000}], playbackEvents:[{type:'pause',actorName:'Alex',segmentIndex:0,positionSeconds:2540,sentAt:message.sentAt+1000},{type:'resume',actorName:'Maya',segmentIndex:0,positionSeconds:2540,sentAt:message.sentAt+5000}], interactionEvents, messages:[message] };
+  return { requestId, title:'The Red Wedding', note:'', createdBy:'member-a', createdByName:'Alex', captureMode:'historical', createdAt:Date.now(), media:{mediaId:'got-s3e9',title:'Game of Thrones',platform:'netflix',season:3,episode:9,sourceUrl:'https://www.netflix.com/title/123'}, segments:[{mediaId:'got-s3e9',startSeconds:2536,endSeconds:2560,startedAt:message.sentAt,endedAt:message.sentAt+24000}], playbackEvents:[{type:'pause',actorId:'member-a',actorAccountId:'user-a',actorName:'Alex',actorAvatar:'🦊',segmentIndex:0,positionSeconds:2540,sentAt:message.sentAt+1000},{type:'resume',actorId:'member-b',actorAccountId:'user-b',actorName:'Maya',actorAvatar:'🐼',segmentIndex:0,positionSeconds:2540,sentAt:message.sentAt+5000}], interactionEvents, messages:[message] };
 }
 (async()=>{
   fake.reset();
@@ -82,6 +83,22 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.strictEqual(first.duplicate,false);
   assert.strictEqual(first.highlight.data.playbackEvents.length,2,'pause/resume events survive server normalization and persistence');
   assert.strictEqual(first.highlight.data.playbackEvents[0].actorName, 'Alex', 'playback system actor survives server normalization');
+  assert.strictEqual(first.highlight.data.playbackEvents[0].actorAccountId, 'user-a', 'playback actor account identity survives normalization');
+  assert.strictEqual(first.highlight.data.playbackEvents[0].actorAvatar, '🦊', 'point-in-time playback actor avatar survives normalization');
+  const signedPlayback = makeHighlight('hl_signed_playback_123');
+  const playbackAt = Date.now() + 10000;
+  const playbackActor = {kind:'playback-state',eventId:'playback_command_test123',highlightRoom:'ROOM01',
+    id:'member-a',actorAccountId:'user-a',name:'Alex',avatar:'🦊',highlightConsent:true,sentAt:playbackAt};
+  signedPlayback.playbackEvents.push({type:'pause',eventId:playbackActor.eventId,actorId:playbackActor.id,
+    actorAccountId:playbackActor.actorAccountId,actorName:playbackActor.name,actorAvatar:playbackActor.avatar,
+    highlightConsent:true,highlightRoom:playbackActor.highlightRoom,sentAt:playbackAt,positionSeconds:2541,
+    segmentIndex:0,highlightInteractionProof:signHighlightInteraction(playbackActor)});
+  assert(store.normalizeHighlightRecord(signedPlayback).playbackEvents.some(event=>event.actorAccountId==='user-a'&&event.actorAvatar==='🦊'),
+    'relay-signed pause/resume actor identity is accepted and retained');
+  const forgedPlayback = {...signedPlayback,playbackEvents:signedPlayback.playbackEvents.map(event=>
+    event.eventId===playbackActor.eventId ? {...event,actorName:'Impostor'} : event)};
+  assert.throws(()=>store.normalizeHighlightRecord(forgedPlayback),/invalid or outside its saved segment/,
+    'tampering with relay-signed playback actor identity is rejected');
   assert.strictEqual(first.highlight.data.createdBy, 'member-a', 'highlight creator identity survives server normalization');
   assert.strictEqual(first.highlight.data.createdByName, 'Alex', 'highlight creator display name survives server normalization');
   assert.strictEqual(first.highlight.data.messages[0].playbackPaused,false,'message pause state is derived from signed media snapshot');
@@ -98,50 +115,86 @@ function makeHighlight(requestId='hl_123456789abc') {
   const shared=await store.shareHighlight('user-a',first.highlight.id);
   assert.strictEqual(shared.ok,true);
   assert.strictEqual(shared.highlight.scope,'shared');
-  assert.strictEqual((await store.listHighlights('user-a','personal')).length,1,'sharing preserves the personal copy');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).length,0,'sharing moves the Highlight out of My Scrapbook instead of leaving a duplicate');
   assert.strictEqual((await store.listHighlights('user-b','shared')).length,1,'active relationship partner can read explicitly shared Highlight');
   const sharedRetry=await store.shareHighlight('user-a',first.highlight.id);
   assert.strictEqual(sharedRetry.duplicate,true,'repeated share does not create a second shared record');
-  // Automatic Our Story persistence: a capture created while offline may first
-  // arrive as a personal row, then a retry carrying the captured relation ID
-  // must repair the missing shared copy without duplicating either row.
+
+  // Reconcile the exact dual-row pattern created by older releases: when a
+  // personal row and its deterministic legacy shared copy both exist, retry
+  // keeps the shared row and soft-deletes the personal duplicate.
+  const legacyInput = makeHighlight('hl_legacy_pair_123456');
+  const legacyPersonal = await store.createHighlight('user-a', legacyInput);
+  const legacySharedRequestId = "hl_share_" + nodeCrypto.createHash("sha256")
+    .update(`user-a|${legacyInput.requestId}|rel-a-b`).digest("hex").slice(0,48);
+  fake.tables.scrapbook_highlights.push({
+    id:'hl_legacy_shared_row',user_id:'user-a',scope:'shared',relation_id:'rel-a-b',
+    request_id:legacySharedRequestId,data:{...legacyPersonal.highlight.data,sharedFromRequestId:legacyInput.requestId},
+    created_at:Date.now(),updated_at:Date.now(),deleted_at:null
+  });
+  const reconciledLegacy = await store.createHighlight('user-a',{...legacyInput,relationId:'rel-a-b'});
+  assert.strictEqual(reconciledLegacy.highlight.id,'hl_legacy_shared_row','legacy shared row is retained as the canonical copy');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).some(row=>row.id===legacyPersonal.highlight.id),false,
+    'legacy personal duplicate is removed from My Scrapbook');
+  assert.strictEqual((await store.listHighlights('user-a','shared')).filter(row=>row.id==='hl_legacy_shared_row').length,1,
+    'legacy Our Story copy remains visible exactly once');
+
+  // Automatic Our Story persistence writes one shared row directly and
+  // remains idempotent across retries.
   const automaticInput = makeHighlight('hl_auto_story_123456');
-  const personalFirst = await store.createHighlight('user-a', automaticInput);
-  assert.strictEqual(personalFirst.shared, false, 'without a captured active relation, save remains personal');
+  const personalFirst = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
+  assert.strictEqual(personalFirst.shared, true, 'capture with an active relation is stored directly in Our Story');
+  assert.strictEqual(personalFirst.highlight.scope, 'shared', 'the saved record itself has shared scope');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).length, 0, 'shared capture does not create a personal Scrapbook copy');
   const automaticRetry = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
-  assert.strictEqual(automaticRetry.duplicate, true, 'retry reuses the existing personal highlight');
-  assert.strictEqual(automaticRetry.shared, true, 'retry repairs the missing Our Story copy');
+  assert.strictEqual(automaticRetry.duplicate, true, 'retry reuses the exact same shared Highlight');
   assert.strictEqual(automaticRetry.sharedHighlight.relationId, 'rel-a-b', 'shared copy belongs to the exact captured relation');
   assert.strictEqual(automaticRetry.sharedReason, null, 'successful shared persistence has no failure reason');
-  assert.strictEqual((await store.listHighlights('user-b','shared')).length, 2, 'partner sees the automatically shared highlight');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).length, 3, 'partner sees each distinct shared memory once, including the reconciled legacy row');
+
+  // Three people may watch in one room, but Our Story remains the A+B pair.
+  // A third guest's opted-in messages and actions must not leak into that pair's memory.
+  const threePersonInput = makeHighlight('hl_three_person_story_123');
+  const partnerMessage = makeMessage('message-partner','member-b');
+  const guestMessage = makeMessage('message-guest','member-c');
+  guestMessage.authorAccountId = 'user-c';
+  guestMessage.highlightProof = signHighlightMessage(guestMessage);
+  threePersonInput.messages.push(partnerMessage, guestMessage);
+  threePersonInput.playbackEvents.push({type:'pause',actorId:'member-c',actorAccountId:'user-c',actorName:'Casey',actorAvatar:'🐱',segmentIndex:0,positionSeconds:2541,sentAt:Date.now()+6000});
+  const pairOnly = await store.createHighlight('user-a', { ...threePersonInput, relationId:'rel-a-b' });
+  assert.deepStrictEqual(pairOnly.highlight.data.messages.map(message=>message.authorAccountId).sort(), ['user-a','user-b'],
+    'Our Story contains only messages from its two relationship members');
+  assert(!pairOnly.highlight.data.playbackEvents.some(event=>event.actorAccountId==='user-c'),
+    'third-party playback actions are excluded from the pairwise Our Story');
   const automaticAgain = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
   assert.strictEqual(automaticAgain.shared, true, 'repeat save confirms the same shared copy');
-  assert.strictEqual((await store.listHighlights('user-b','shared')).length, 2, 'automatic sharing is idempotent');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).length, 4, 'automatic sharing is idempotent');
   const wrongRelation = await store.createHighlight('user-a', { ...makeHighlight('hl_wrong_relation_123'), relationId:'rel-not-owned' });
   assert.strictEqual(wrongRelation.shared, false, 'unowned or inactive relation ID cannot create a shared copy');
   assert.strictEqual(wrongRelation.sharedReason, 'captured-relation-inactive', 'inactive captured relation is explicitly distinguished from a transient unconfirmed share');
   const deleted=await store.removeHighlight('user-a',shared.highlight.id);
   assert.strictEqual(deleted.removed,true);
-  assert.strictEqual((await store.listHighlights('user-b','shared')).length,1,'deleting the explicit shared copy leaves the independent automatic Our Story copy intact');
-  const automaticSharedRow = (await store.listHighlights('user-a','shared')).find(row => row.data?.sharedFromRequestId === automaticInput.requestId);
-  assert(automaticSharedRow, 'automatic Our Story copy remains independently addressable');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).length,3,'deleting the first shared Highlight leaves the other pairwise Story Highlights intact');
+  const automaticSharedRow = (await store.listHighlights('user-a','shared')).find(row => row.requestId === automaticInput.requestId);
+  assert(automaticSharedRow, 'automatic Our Story Highlight remains independently addressable');
   await store.removeHighlight('user-a', automaticSharedRow.id);
-  assert.strictEqual((await store.listHighlights('user-b','shared')).length,0,'deleting both shared copies removes them from the partner listing');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).length,2,'deleting the first two shared Highlights leaves the legacy and three-person Story Highlights');
   const afterDeleteRetry = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
   assert.strictEqual(afterDeleteRetry.shared, false, 'a deleted shared copy is not silently resurrected by a duplicate capture retry');
   assert.strictEqual(afterDeleteRetry.sharedReason, 'shared-copy-deleted', 'a deliberately deleted shared copy is reported as terminal and is not retried forever');
-  assert.strictEqual((await store.listHighlights('user-b','shared')).length,0, 'deleted Our Story highlight remains deleted after retry');
-  assert.strictEqual((await store.listHighlights('user-a','personal')).length,3,'deleting shared copies does not delete any personal Highlights');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).length,2, 'deleted Our Story highlight remains deleted after retry');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).length,1,'only the unrelated private Highlight remains in My Scrapbook');
 
-  // A user may manually share from Scrapbook before the next capture retry.
-  // The automatic capture path must converge on that exact relation-scoped
-  // request ID rather than create a second Our Story copy.
+  // A user may manually move a private Highlight into Our Story. A later retry
+  // must reuse that same row rather than create a second memory.
   const convergeInput = makeHighlight('hl_manual_auto_converge_123');
   const convergePersonal = await store.createHighlight('user-a', convergeInput);
   const manualCopy = await store.shareHighlight('user-a', convergePersonal.highlight.id);
+  assert.strictEqual(manualCopy.highlight.id, convergePersonal.highlight.id, 'manual sharing moves the original row instead of creating a second copy');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).length, 1, 'moved shared memory no longer appears in personal list');
   const autoRetryAfterManual = await store.createHighlight('user-a', { ...convergeInput, relationId:'rel-a-b' });
-  assert.strictEqual(autoRetryAfterManual.shared, true, 'automatic retry recognizes an already manually shared copy');
-  assert.strictEqual(autoRetryAfterManual.sharedHighlight.id, manualCopy.highlight.id, 'manual and automatic sharing converge on the same shared record');
+  assert.strictEqual(autoRetryAfterManual.shared, true, 'automatic retry recognizes the already shared record');
+  assert.strictEqual(autoRetryAfterManual.sharedHighlight.id, manualCopy.highlight.id, 'manual and automatic sharing converge on the same row');
 
   // Older records may contain a streaming-site logo or no usable artwork.
   // Verify that a later list request repairs the existing JSON record through

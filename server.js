@@ -667,8 +667,20 @@ function handlePlaybackMessage(ws,s,p) {
       const position=hours>0?`${hours}:${String(minutes).padStart(2,"0")}:${String(remainder).padStart(2,"0")}`:
         `${minutes}:${String(remainder).padStart(2,"0")}`;
       const action=event==="play"?"resumed the video":event==="pause"?"paused the video":`jumped to ${position}`;
-      broadcast(s.room,{type:"message",payload:{kind:"system",eventId:`playback_${String(p.commandId)}`,
-        text:`${s.profile?.name||"A viewer"} ${action}`}});
+      const playbackActor = {
+        kind:"playback-state",eventId:`playback_${String(p.commandId)}`,
+        highlightRoom:String(s.room||""),id:String(s.clientId||""),
+        actorAccountId:s.profile?.accountId||null,name:String(s.profile?.name||"A viewer"),
+        avatar:String(s.profile?.avatar||""),highlightConsent:s.highlightConsent===true,sentAt:Date.now()
+      };
+      broadcast(s.room,{type:"message",payload:{kind:"system",eventId:playbackActor.eventId,
+        text:`${s.profile?.name||"A viewer"} ${action}`,
+        playbackAction:event==="play"?"resume":event==="pause"?"pause":null,
+        positionSeconds:Math.max(0,Number(playbackPosition(x))||0),sentAt:playbackActor.sentAt,
+        actorId:playbackActor.id,actorAccountId:playbackActor.actorAccountId,
+        actorName:playbackActor.name,actorAvatar:playbackActor.avatar,
+        highlightConsent:playbackActor.highlightConsent,highlightRoom:playbackActor.highlightRoom,
+        highlightInteractionProof:playbackActor.highlightConsent ? signHighlightInteraction(playbackActor) : null}});
     }
   };
   const seq=Number(p.syncSeq);
