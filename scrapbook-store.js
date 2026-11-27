@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const { getSupabaseAdmin } = require("./supabase");
 const { publicUser } = require("./auth-store");
-const { verifyHighlightMessage, verifyHighlightInteraction, verifyHighlightRoomStartProof } = require("./highlight-proof");
+const { verifyHighlightMessage, verifyHighlightInteraction } = require("./highlight-proof");
 
 function id(prefix = "id") {
   return `${prefix}_${crypto.randomBytes(9).toString("hex")}`;
@@ -15,9 +15,42 @@ const TMDB_BACKDROP_RE = /image[.]tmdb[.]org[/]t[/]p[/]w1280[/]/;
 function tmdbBackdropFrom(list) {
   return Array.isArray(list) ? (list.find(u => typeof u === "string" && TMDB_BACKDROP_RE.test(u)) || null) : null;
 }
+function artworkTitleKey(value) {
+  return String(value || "")
+    .replace(/\s*[|•]\s*(?:s(?:eason)?\s*\d{1,2}\s*[:x.-]?\s*e(?:p(?:isode)?)?\s*\d{1,3}|episode\s*\d{1,3}|ep\.?\s*\d{1,3}).*$/i, " ")
+    .replace(/\b(?:s(?:eason)?\s*\d{1,2}\s*[:x.-]?\s*e(?:p(?:isode)?)?\s*\d{1,3}|season\s*\d{1,2}\s*episode\s*\d{1,3}|episode\s*\d{1,3}|ep\.?\s*\d{1,3})\b.*$/i, " ")
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+function hasVerifiedTmdbIdentity(entry = {}) {
+  if (String(entry.metadataProvider || entry.metadata_provider || "").toLowerCase() !== "tmdb") return false;
+  const id = String(entry.metadataId || entry.metadata_id || "");
+  if (!/^[1-9]\d*$/.test(id)) return false;
+  // Both names must be present and agree. A valid-looking image.tmdb.org URL
+  // or numeric ID is not proof that the asset belongs to the watched title.
+  const title = artworkTitleKey(entry.title);
+  const canonical = artworkTitleKey(entry.canonicalTitle || entry.canonical_title);
+  return !!title && !!canonical && title === canonical;
+}
+function safeArtworkUrl(value, identity) {
+  const url = safeImageUrl(value);
+  if (!url) return null;
+  return isTmdbUrl(url) && !hasVerifiedTmdbIdentity(identity) ? null : url;
+}
 
 function rowToEntry(row) {
   if (!row) return null;
+  const identity = {
+    title: row.title || "",
+    canonicalTitle: row.canonical_title || "",
+    metadataProvider: row.metadata_provider || "",
+    metadataId: row.metadata_id || ""
+  };
+  const candidates = (Array.isArray(row.artwork_candidates) ? row.artwork_candidates : [])
+    .map(url => safeArtworkUrl(url, identity)).filter(Boolean);
+  const artwork = safeArtworkUrl(row.artwork, identity) || safeArtworkUrl(row.thumbnail, identity);
+  const thumbnail = safeArtworkUrl(row.thumbnail, identity) || artwork;
+  const backdrop = safeArtworkUrl(row.backdrop, identity) || safeArtworkUrl(tmdbBackdropFrom(candidates), identity);
+  const verifiedTmdb = hasVerifiedTmdbIdentity(identity);
   return {
     id: row.id,
     userId: row.user_id,
@@ -27,12 +60,12 @@ function rowToEntry(row) {
     title: row.title,
     kind: row.kind,
     contentType: row.content_type || row.kind,
-    thumbnail: row.thumbnail,
-    artwork: row.artwork || row.thumbnail || null,
-    // Legacy rows (and deployments missing the backdrop column) still carry the
-    // TMDB w1280 backdrop inside artwork_candidates.
-    backdrop: row.backdrop || tmdbBackdropFrom(row.artwork_candidates) || null,
-    artworkCandidates: Array.isArray(row.artwork_candidates) ? row.artwork_candidates : [],
+    thumbnail,
+    artwork,
+    // Legacy rows may carry a TMDB backdrop in artwork_candidates. It is only
+    // exposed when the row's provider ID and title identity are consistent.
+    backdrop,
+    artworkCandidates: candidates,
     canonicalTitle: row.canonical_title || row.title,
     platform: row.platform,
     season: seasonIntOrNull(row.season),
@@ -50,9 +83,10 @@ function rowToEntry(row) {
     togetherDurationSec: Number(row.together_duration_sec || 0),
     sessionCount: Number(row.session_count || 0),
     completedAt: row.completed_at == null ? null : Number(row.completed_at),
-    metadataProvider: row.metadata_provider || "",
-    metadataId: row.metadata_id || "",
-    metadataYear: row.metadata_year == null ? null : Number(row.metadata_year),
+    metadataProvider: String(row.metadata_provider || "").toLowerCase() === "tmdb" && !verifiedTmdb ? "" : (row.metadata_provider || ""),
+    metadataId: String(row.metadata_provider || "").toLowerCase() === "tmdb" && !verifiedTmdb ? "" : (row.metadata_id || ""),
+    metadataIdentityVerified: verifiedTmdb,
+    metadataYear: String(row.metadata_provider || "").toLowerCase() === "tmdb" && !verifiedTmdb ? null : (row.metadata_year == null ? null : Number(row.metadata_year)),
     storyTotalEpisodes: Number(row.story_total_episodes || 0),
     storyEpisodesCompleted: Number(row.story_episodes_completed || 0),
     storyProgress: row.story_progress == null ? null : Number(row.story_progress),
@@ -119,19 +153,20 @@ function safeImageUrl(u) {
   const v = String(u == null ? "" : u).trim();
   return /^https?:[/][/]/i.test(v) && v.length <= 2000 ? v : null;
 }
-function pickArt(incoming, existing) {
-  const next = safeImageUrl(incoming);
-  const old = safeImageUrl(existing);
+function pickArt(incoming, existing, identity) {
+  const next = safeArtworkUrl(incoming, identity);
+  const old = safeArtworkUrl(existing, identity);
   if (!next) return old;
   if (!old) return next;
-  if (isTmdbUrl(old) && !isTmdbUrl(next)) return old;
+  // Verified provider art remains preferred over a page-level fallback.
+  if (isTmdbUrl(old) && hasVerifiedTmdbIdentity(identity) && !isTmdbUrl(next)) return old;
   return next;
 }
-function pickCandidates(incoming, existing) {
-  const next = (Array.isArray(incoming) ? incoming : []).map(safeImageUrl).filter(Boolean).slice(0, 8);
-  const old = (Array.isArray(existing) ? existing : []).map(safeImageUrl).filter(Boolean);
+function pickCandidates(incoming, existing, identity) {
+  const next = (Array.isArray(incoming) ? incoming : []).map(url => safeArtworkUrl(url, identity)).filter(Boolean).slice(0, 8);
+  const old = (Array.isArray(existing) ? existing : []).map(url => safeArtworkUrl(url, identity)).filter(Boolean);
   if (!next.length) return old;
-  if (old.some(isTmdbUrl) && !next.some(isTmdbUrl)) return old;
+  if (old.some(isTmdbUrl) && hasVerifiedTmdbIdentity(identity) && !next.some(isTmdbUrl)) return old;
   return next;
 }
 // Integer columns (bigint/integer) reject fractional values outright.
@@ -139,44 +174,64 @@ function toInt(v) { const n = Number(v); return Number.isFinite(n) && n > 0 ? Ma
 
 function normalizeEntry(entry, existing = null) {
   const t = now();
-  const providerMatchesExisting = !existing?.metadata_provider || !existing?.metadata_id ||
-    (String(entry.metadataProvider || "").toLowerCase() === String(existing.metadata_provider || "").toLowerCase() && String(entry.metadataId || "") === String(existing.metadata_id || ""));
+  const existingProvider = String(existing?.metadata_provider || "").toLowerCase();
+  const existingIdentity = {
+    title: existing?.title,
+    canonicalTitle: existing?.canonical_title,
+    metadataProvider: existing?.metadata_provider,
+    metadataId: existing?.metadata_id
+  };
+  // An old mismatched TMDB identity must not be "sticky" merely because the
+  // same row is being updated. Otherwise a corrupt ID/title pair could survive
+  // every later heartbeat and keep poisoning artwork selection.
+  const existingTmdbIdentityInvalid = existingProvider === "tmdb" && !hasVerifiedTmdbIdentity(existingIdentity);
+  const existingHasTrustedIdentity = !!(existing?.metadata_provider && existing?.metadata_id) &&
+    !existingTmdbIdentityInvalid;
+  const providerMatchesExisting = !existingHasTrustedIdentity ||
+    (String(entry.metadataProvider || "").toLowerCase() === existingProvider && String(entry.metadataId || "") === String(existing.metadata_id || ""));
   const incomingSeason = seasonIntOrNull(entry.season), incomingEpisode = positiveIntOrNull(entry.episode);
   const episodeCoordinatesConflict = (seasonIntOrNull(existing?.season) != null && incomingSeason != null && seasonIntOrNull(existing.season) !== incomingSeason) ||
     (positiveIntOrNull(existing?.episode) && incomingEpisode && positiveIntOrNull(existing.episode) !== incomingEpisode);
   const incomingMatchesExisting = providerMatchesExisting && !episodeCoordinatesConflict;
-  const preserveVerifiedMetadata = !!(existing?.metadata_provider && existing?.metadata_id && !incomingMatchesExisting);
-  const art = pickArt(entry.artwork || entry.thumbnail, existing?.artwork || existing?.thumbnail);
+  const preserveVerifiedMetadata = existingHasTrustedIdentity && !incomingMatchesExisting;
+  const oldTitle = existingTmdbIdentityInvalid ? "" : (existing?.title || "");
+  const oldCanonical = existingTmdbIdentityInvalid ? "" : (existing?.canonical_title || "");
+  const nextTitle = String((preserveVerifiedMetadata ? oldTitle : entry.title) || oldTitle || entry.title || "Untitled").slice(0,240);
+  const nextCanonicalTitle = String((preserveVerifiedMetadata ? oldCanonical : entry.canonicalTitle) || oldCanonical || entry.canonicalTitle || entry.title || oldTitle || "Untitled").slice(0,240);
+  let nextMetadataProvider = String((existingTmdbIdentityInvalid ? "" : existing?.metadata_provider) || entry.metadataProvider || "").slice(0,40);
+  let nextMetadataId = String((existingTmdbIdentityInvalid ? "" : existing?.metadata_id) || entry.metadataId || "").slice(0,80);
+  let nextMetadataYear = Number(!existingTmdbIdentityInvalid ? existing?.metadata_year : 0) > 0 ? Math.round(Number(existing.metadata_year)) : (Number(entry.metadataYear) > 0 ? Math.round(Number(entry.metadataYear)) : null);
+  const artworkIdentity = { title: nextTitle, canonicalTitle: String(entry.canonicalTitle || existing?.canonical_title || ""), metadataProvider: nextMetadataProvider, metadataId: nextMetadataId };
+  // A TMDB ID whose canonical title conflicts with the page title is a corrupt
+  // identity. Drop that ID and its artwork together; never treat the CDN host
+  // as proof that a poster belongs to this memory.
+  if (nextMetadataProvider.toLowerCase() === "tmdb" && !hasVerifiedTmdbIdentity(artworkIdentity)) {
+    nextMetadataProvider = ""; nextMetadataId = ""; nextMetadataYear = null;
+    artworkIdentity.metadataProvider = ""; artworkIdentity.metadataId = "";
+  }
+  const art = pickArt(entry.artwork || entry.thumbnail, existing?.artwork || existing?.thumbnail, artworkIdentity);
   return {
     source_key: String(entry.sourceKey || existing?.source_key || "").slice(0, 180),
-    title: String((preserveVerifiedMetadata ? existing?.title : entry.title) || existing?.title || "Untitled").slice(0, 240),
+    title: nextTitle,
     // "manual" is a Manual Memory kept with /keep. It is a first-class type
     // so manually kept content is never mislabelled as movie/series/anime.
     kind: preserveVerifiedMetadata ? (existing?.kind || "movie") : (CONTENT_TYPES.includes(entry.contentType || entry.kind) ? (entry.contentType || entry.kind) : (existing?.kind || "movie")),
     content_type: preserveVerifiedMetadata ? (existing?.content_type || existing?.kind || "movie") : (CONTENT_TYPES.includes(entry.contentType || entry.kind) ? (entry.contentType || entry.kind) : (existing?.content_type || existing?.kind || "movie")),
-    canonical_title: String((preserveVerifiedMetadata ? existing?.canonical_title : entry.canonicalTitle) || existing?.canonical_title || entry.title || existing?.title || "Untitled").slice(0,240),
+    canonical_title: nextCanonicalTitle,
     artwork: art,
-    backdrop: pickArt(entry.backdrop, existing?.backdrop),
-    artwork_candidates: pickCandidates(entry.artworkCandidates, existing?.artwork_candidates),
+    backdrop: pickArt(entry.backdrop, existing?.backdrop, artworkIdentity),
+    artwork_candidates: pickCandidates(entry.artworkCandidates, existing?.artwork_candidates, artworkIdentity),
     thumbnail: art,
     platform: String(entry.platform || existing?.platform || "").slice(0, 80),
-    // entry.season/episode arrive as null for movies; Number(null) is 0 and
-    // Number.isFinite(0) is true, so guard against null explicitly or every
-    // movie would be written as "season 0".
     // Season zero is a valid Specials season; null is unknown.
     season: (preserveVerifiedMetadata ? seasonIntOrNull(existing?.season) : seasonIntOrNull(entry.season)) ?? seasonIntOrNull(existing?.season),
     episode: (preserveVerifiedMetadata ? positiveIntOrNull(existing?.episode) : positiveIntOrNull(entry.episode)) ?? positiveIntOrNull(existing?.episode),
-    // Missing or conflicting lower-confidence metadata never erases a known
-    // episode name; a matching authoritative provider may correct it.
     episode_title: (preserveVerifiedMetadata ? existing?.episode_title : (entry.episodeTitle || existing?.episode_title)) ? String(preserveVerifiedMetadata ? existing.episode_title : (entry.episodeTitle || existing.episode_title)).slice(0,240) : null,
     episode_metadata_provider: String(existing?.episode_metadata_provider || entry.episodeMetadataProvider || "").slice(0,40),
     episode_metadata_id: String(existing?.episode_metadata_id || entry.episodeMetadataId || "").slice(0,80),
     episode_numbering_system: String(existing?.episode_numbering_system || entry.episodeNumberingSystem || "").slice(0,40),
     absolute_episode_number: positiveIntOrNull(existing?.absolute_episode_number ?? entry.absoluteEpisodeNumber),
     progress: Math.max(fractionOrZero(entry.progress), fractionOrZero(existing?.progress)),
-    // Latest media position and media duration are snapshots, never watch-time
-    // accumulators. Furthest progress is stored separately above. Clamp a
-    // snapshot to its own duration when one is available.
     media_position_sec: (() => {
       const incomingAt=Number(entry.lastWatchedAt)||t, existingAt=Number(existing?.last_watched_at)||0;
       const raw=nonNegativeIntOrNull(entry.mediaPositionSec ?? entry.currentTime);
@@ -195,21 +250,14 @@ function normalizeEntry(entry, existing = null) {
     watch_duration_sec: toInt(existing
       ? Number(existing.watch_duration_sec || 0) + (Number(entry.watchDurationDeltaSec) || 0)
       : (Number(entry.watchDurationDeltaSec) || Number(entry.watchDurationSec) || 0)),
-    // Same delta-accumulation pattern as watch_duration_sec, kept as an
-    // entirely separate column — see sampleTogether() in
-    // scrapbook-collector.js for exactly what this counts.
     together_duration_sec: toInt(existing
       ? Number(existing.together_duration_sec || 0) + (Number(entry.togetherDurationDeltaSec) || 0)
       : (Number(entry.togetherDurationDeltaSec) || Number(entry.togetherDurationSec) || 0)),
     session_count: toInt(Number(existing?.session_count || 0) + (Number(entry.sessionCountDelta) || 0)) || 1,
-    // Earliest non-null wins — a later re-watch reaching 'completed' again
-    // must not overwrite the original completion date.
     completed_at: existing?.completed_at != null ? existing.completed_at : (Number(entry.completedAt) > 0 ? Math.round(Number(entry.completedAt)) : null),
-    // Existing verified provider identity wins over a later conflicting or
-    // weaker page-derived value. Resolver enrichment may fill an empty slot.
-    metadata_provider: String(existing?.metadata_provider || entry.metadataProvider || "").slice(0,40),
-    metadata_id: String(existing?.metadata_id || entry.metadataId || "").slice(0,80),
-    metadata_year: Number(existing?.metadata_year) > 0 ? Math.round(Number(existing.metadata_year)) : (Number(entry.metadataYear) > 0 ? Math.round(Number(entry.metadataYear)) : null),
+    metadata_provider: nextMetadataProvider,
+    metadata_id: nextMetadataId,
+    metadata_year: nextMetadataYear,
     story_total_episodes: preserveVerifiedMetadata ? toInt(Number(existing?.story_total_episodes || 0)) : toInt(Number(entry.storyTotalEpisodes) || Number(existing?.story_total_episodes || 0)),
     story_episodes_completed: preserveVerifiedMetadata ? toInt(Number(existing?.story_episodes_completed || 0)) : toInt(Number(entry.storyEpisodesCompleted) || Number(existing?.story_episodes_completed || 0)),
     story_progress: preserveVerifiedMetadata || entry.storyProgress == null ? (existing?.story_progress ?? null) : fractionOrZero(entry.storyProgress),
@@ -848,10 +896,6 @@ function normalizeHighlightRecord(input) {
       highlightInteractionProof:String(event.highlightInteractionProof)
     };
   }).sort((a, b) => a.sentAt - b.sentAt);
-  const highlightRoom = highlightText(input.highlightRoom || captureRoom, 80) || null;
-  if (input.captureMode === "ongoing" && captureRoom && highlightRoom !== captureRoom) {
-    throw Object.assign(new Error("A live Highlight approval cannot be used with messages from another room."), { status:403 });
-  }
   const createdAt = Math.max(0, Number(input.createdAt) || now());
   return {
     requestId,
@@ -877,30 +921,14 @@ function normalizeHighlightRecord(input) {
     },
     segments, messages, playbackEvents, interactionEvents, createdAt,
     createdBy: highlightText(input.createdBy, 128) || null,
-    createdByAccountId: highlightText(input.createdByAccountId, 128) || null,
     createdByName: highlightText(input.createdByName, 24) || null,
-    highlightRoom,
-    roomConsentVersion: Number(input.roomConsentVersion) === 1 ? 1 : null,
-    roomConsentRequestId: highlightText(input.roomConsentRequestId, 100) || null,
-    roomConsentProof: typeof input.roomConsentProof === "string" ? input.roomConsentProof.slice(0, 24000) : null,
-    roomConsentApprovals: (Array.isArray(input.roomConsentApprovals) ? input.roomConsentApprovals : [])
-      .filter(value => typeof value === "string" && value.startsWith("v1.")).slice(0,32).map(value => value.slice(0,24000)),
-    relationId: highlightText(input.relationId, 128) || null,
     captureMode: input.captureMode === "ongoing" ? "ongoing" : "historical"
   };
 }
 function highlightRowView(row) {
-  const data = row.data && typeof row.data === "object" ? { ...row.data } : {};
-  // The relay-signed room approval remains server-side. It contains the full
-  // approved connection snapshot and is only needed for trusted future checks
-  // such as manual share; do not disclose that token to scrapbook viewers.
-  delete data.roomConsentProof;
-  delete data.roomConsentApprovals;
-  delete data.roomConsentParticipants;
-  delete data.roomConsentParticipantIds;
   return {
     id: row.id, ownerId: row.user_id, scope: row.scope, relationId: row.relation_id || null,
-    requestId: row.request_id, data, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0)
+    requestId: row.request_id, data: row.data || {}, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0)
   };
 }
 async function resolveHighlightArtwork(record) {
@@ -975,48 +1003,10 @@ function filterHighlightDataForRelation(data, relation) {
 }
 async function createHighlight(userId, input) {
   const record = normalizeHighlightRecord(input);
-  const ownerId = String(userId);
-  const requestedRelationId = highlightText(input?.relationId, 128);
-  let roomApproval = null;
-  let roomApprovals = [];
-  if (record.captureMode === "ongoing") {
-    const proofValues = record.roomConsentApprovals.length
-      ? record.roomConsentApprovals : [record.roomConsentProof].filter(Boolean);
-    roomApprovals = proofValues.map(verifyHighlightRoomStartProof);
-    roomApproval = roomApprovals.at(-1) || null;
-    const approvalsValid = roomApprovals.length > 0 && roomApprovals.length === proofValues.length &&
-      roomApprovals.length <= 32 && new Set(roomApprovals.map(item => item.consentRequestId)).size === roomApprovals.length &&
-      roomApprovals.every(item => item &&
-        item.room === String(record.highlightRoom || "") &&
-        item.captureRequestId === String(record.requestId) &&
-        item.initiatorClientId === String(record.createdBy || "") &&
-        item.initiatorAccountId === ownerId &&
-        item.mediaId === String(record.media?.mediaId || "") &&
-        item.participantClientIds.includes(String(record.createdBy || "")) &&
-        item.participantAccountIds.includes(ownerId));
-    const validRoomApproval = approvalsValid && roomApproval &&
-      roomApproval.consentRequestId === String(record.roomConsentRequestId || "") &&
-      String(record.createdByAccountId || "") === ownerId && record.roomConsentVersion === 1;
-    if (!validRoomApproval) {
-      throw Object.assign(new Error("A live Highlight requires unanimous in-room approval before it can be saved."), { status:403 });
-    }
-    // Authorization is segment-scoped. A resumed capture keeps events from
-    // earlier approved rounds, but each event must match a signed client+account
-    // pair from at least one round. This prevents clientId reuse after an
-    // account switch from importing the new account's messages.
-    const approvedIdentities = new Set(roomApprovals.flatMap(item =>
-      item.participantSnapshot.map(participant => `${participant.clientId}\u0000${participant.accountId || ""}`)));
-    const isApprovedIdentity = (clientId, accountId) => approvedIdentities.has(
-      `${String(clientId || "")}\u0000${String(accountId || "")}`);
-    record.messages = record.messages.filter(message =>
-      isApprovedIdentity(message.authorId, message.authorAccountId));
-    record.playbackEvents = record.playbackEvents.filter(event =>
-      isApprovedIdentity(event.actorId, event.actorAccountId));
-    record.interactionEvents = record.interactionEvents.filter(event =>
-      isApprovedIdentity(event.actorId, event.actorAccountId));
-  }
   await resolveHighlightArtwork(record);
   const sb = getSupabaseAdmin();
+  const ownerId = String(userId);
+  const requestedRelationId = highlightText(input?.relationId, 128);
   let existing = await q(sb.from("scrapbook_highlights").select("*").eq("user_id", ownerId).eq("request_id", record.requestId).maybeSingle());
   let row = existing;
   let duplicate = !!existing;
@@ -1024,24 +1014,14 @@ async function createHighlight(userId, input) {
   // A Highlight captured for an active Our Story is stored ONCE in shared
   // scope. It must not first create a personal row and then copy itself.
   let activeRelation = null;
-  let sharingBlockedReason = null;
   if (requestedRelationId) {
     const candidate = await getActiveRelationRow(ownerId);
     if (candidate && String(candidate.id) === requestedRelationId && isActiveRelationRow(candidate)) {
       activeRelation = candidate;
     }
   }
-  if (activeRelation && record.captureMode === "ongoing") {
-    const pairMembers = [String(activeRelation.user1_id), String(activeRelation.user2_id)];
-    const approvedPairPresent = roomApproval && pairMembers.every(member => roomApproval.participantAccountIds.includes(member));
-    if (!approvedPairPresent) {
-      activeRelation = null;
-      sharingBlockedReason = "room-consent-required";
-    }
-  }
   const targetScope = activeRelation ? "shared" : "personal";
   const targetRelationId = activeRelation ? requestedRelationId : null;
-  record.relationId = targetRelationId;
   if (activeRelation) {
     // Our Story is a two-person memory space, even when the watch room has
     // additional guests. A third participant's consent to private Highlights
@@ -1112,7 +1092,7 @@ async function createHighlight(userId, input) {
   return {
     highlight:view, duplicate, shared:row.scope === "shared",
     sharedHighlight:row.scope === "shared" ? view : null,
-    sharedReason:sharingBlockedReason || (requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null)
+    sharedReason:requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null
   };
 }
 async function listHighlights(userId, scope = "personal") {
@@ -1161,27 +1141,6 @@ async function shareHighlight(userId, highlightId) {
   if (row.scope === "shared") return { ok:true, duplicate:true, highlight:highlightRowView(row) };
   const relation = await getActiveRelationRow(userId);
   if (!relation || !isActiveRelationRow(relation)) return { ok:false, status:409, error:"An active Our Story is required to share a Highlight." };
-  if (row.data?.captureMode === "ongoing") {
-    const proofValues = Array.isArray(row.data.roomConsentApprovals) && row.data.roomConsentApprovals.length
-      ? row.data.roomConsentApprovals : [row.data.roomConsentProof].filter(Boolean);
-    const approvals = proofValues.map(verifyHighlightRoomStartProof);
-    const approval = approvals.at(-1) || null;
-    const pairMembers = [String(relation.user1_id), String(relation.user2_id)];
-    const allPairMembersApproved = new Set(approvals.flatMap(item => item?.participantAccountIds || []));
-    const valid = approval && approvals.length === proofValues.length && approvals.length <= 32 &&
-      new Set(approvals.map(item => item?.consentRequestId)).size === approvals.length &&
-      approvals.every(item => item && item.captureRequestId === String(row.request_id) &&
-        item.room === String(row.data.highlightRoom || "") &&
-        item.initiatorAccountId === String(userId) &&
-        item.initiatorClientId === String(row.data.createdBy || "") &&
-        item.mediaId === String(row.data.media?.mediaId || "")) &&
-      approval.consentRequestId === String(row.data.roomConsentRequestId || "") &&
-      String(row.data.createdByAccountId || "") === String(userId) &&
-      pairMembers.every(member => allPairMembersApproved.has(member));
-    if (!valid || Number(row.data.roomConsentVersion) !== 1) {
-      return { ok:false, status:403, error:"Live Highlights require unanimous in-room approval before they can be shared to Our Story." };
-    }
-  }
   const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
     .update(`${String(userId)}|${row.request_id}|${relation.id}`).digest("hex").slice(0, 48);
   const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
@@ -1269,7 +1228,7 @@ const LOCK_WAIT_MS = Math.max(50, Number(process.env.SCRAPBOOK_LOCK_WAIT_MS) || 
 // Test-only hooks (never set in production): beforeRpc(name, params) runs
 // before each fenced write; renew=false stops lease renewal (simulates a
 // stalled worker whose lease expires).
-const testHooks = { beforeRpc: null, renew: true };
+const testHooks = { beforeRpc: null, renew: true, hasVerifiedTmdbIdentity, artworkTitleKey, pickArt, pickCandidates };
 const leaseCtx = new AsyncLocalStorage();
 function heldFences() {
   const held = leaseCtx.getStore();
@@ -2583,8 +2542,33 @@ async function recoverArtwork(userId, {recordId,scope}={}) {
     if(valid(entry.artwork)&&valid(entry.backdrop))return {ok:true,complete:true};
     const art=await require('./metadata-resolver').recoverArtwork(entry);
     if(art.transient)return {ok:false,status:503,error:'Artwork provider temporarily unavailable.'};
+    const verifiedIdentity = String(art.metadataProvider || '').toLowerCase()==='tmdb'
+      && /^[1-9]\d*$/.test(String(art.metadataId || ''))
+      && artworkTitleKey(art.canonicalTitle)===artworkTitleKey(entry.title)
+      && !!artworkTitleKey(entry.title);
     const patch={};
-    for(const field of ['artwork','backdrop'])if(!valid(entry[field])&&valid(art[field]))patch[field]=art[field];
+    if(verifiedIdentity){
+      patch.metadata_provider='tmdb';
+      patch.metadata_id=String(art.metadataId);
+      patch.metadata_year=Number(art.metadataYear)>0?Math.round(Number(art.metadataYear)):null;
+      patch.canonical_title=String(art.canonicalTitle).slice(0,240);
+      // Once an exact TMDB detail response verifies this title, replace old
+      // page/recommendation artwork with the provider's own poster/banner.
+      if(valid(art.artwork)){
+        patch.artwork=art.artwork;
+        patch.thumbnail=art.artwork;
+      }else if(!valid(entry.artwork)){
+        patch.artwork=null; patch.thumbnail=null;
+      }
+      if(valid(art.backdrop))patch.backdrop=art.backdrop;
+      else if(!valid(entry.backdrop))patch.backdrop=null;
+      const rawCandidates=shared?(row.entry?.artwork_candidates||row.entry?.artworkCandidates):row.artwork_candidates;
+      const safeFallbacks=(Array.isArray(rawCandidates)?rawCandidates:[])
+        .filter(url=>safeImageUrl(url)&&!isTmdbUrl(url));
+      patch.artwork_candidates=[art.artwork,art.backdrop,...safeFallbacks].filter((value,index,list)=>valid(value)&&list.indexOf(value)===index).slice(0,8);
+    }else{
+      for(const field of ['artwork','backdrop'])if(!valid(entry[field])&&valid(art[field]))patch[field]=art[field];
+    }
     if(!Object.keys(patch).length)return {ok:true,complete:false};
     let updated;
     if(shared){
@@ -2594,7 +2578,11 @@ async function recoverArtwork(userId, {recordId,scope}={}) {
       for(const field of Object.keys(patch))change=row[field]==null?change.is(field,null):change.eq(field,row[field]);
       updated=await q(change.select('id'));
     }
-    if(updated?.length)return {ok:true,complete:valid(patch.artwork||entry.artwork)&&valid(patch.backdrop||entry.backdrop),recovered:true};
+    if(updated?.length){
+      const finalArtwork=patch.artwork!==undefined?patch.artwork:entry.artwork;
+      const finalBackdrop=patch.backdrop!==undefined?patch.backdrop:entry.backdrop;
+      return {ok:true,complete:valid(finalArtwork)&&valid(finalBackdrop),recovered:true,identityVerified:verifiedIdentity};
+    }
   }
   return {ok:false,status:409,error:'Memory changed; recovery will retry.'};
 }

@@ -79,14 +79,21 @@ async function seasonCounts(id, numberOfSeasons, seasons) {
 // Episode 1" queries TMDB as "Lanterns". Similarity scoring needs the bare
 // title; the noisy form scored 0.25 against the correct show and was rejected.
 function cleanQuery(v) {
-  let t = clean(v, MAX_TITLE);
-  t = t.replace(/\bS\d{1,2}\s*[x\-]?\s*E\d{1,3}\b/ig, " ")
+  const stripNoise = value => clean(value, MAX_TITLE)
+    .replace(/\bS\s*\d{1,2}\s*[:x.\-]?\s*E\s*\d{1,3}\b/ig, " ")
     .replace(/\bseason\s*\d+\b/ig, " ").replace(/\bepisode\s*\d+\b/ig, " ").replace(/\bep\.?\s*\d+\b/ig, " ")
-    .replace(/\((?:19|20)\d{2}\)/g, " ").replace(/\s(?:19|20)\d{2}$/, " ").replace(/\b(?:full movie|full film|watch online|watch free|online free|free online|hd|1080p|720p)\b/ig, " ")
-    .replace(/\s*[|\u2022]\s*.*$/, " ");
-  t = t.replace(/\s+[-\u2013\u2014]\s*$/g, " ").replace(/^\s*[-\u2013\u2014]\s+/g, " ");
-  return clean(t.replace(/\s+[-\u2013\u2014]\s+(?=$)/, " "));
+    .replace(/\((?:19|20)\d{2}\)/g, " ").replace(/\s(?:19|20)\d{2}$/, " ")
+    .replace(/\b(?:full movie|full film|watch online|watch free|online free|free online|hd|1080p|720p)\b/ig, " ")
+    .replace(/\s+[-\u2013\u2014]\s*$/g, " ").replace(/^\s*[-\u2013\u2014]\s+/g, " ")
+    .replace(/^[|\u2022\s]+|[|\u2022\s]+$/g, " ");
+  // Episode-first titles can contain the series name in a later pipe segment:
+  // "EPISODE 102 | Bachelor Point | S5 | Cast | Channel".
+  const parts = clean(v, MAX_TITLE).split('|').map(stripNoise);
+  const meaningful = parts.find(part => part.length >= 3
+    && !/^(?:episode(?:\s*\d+)?|ep\.?\s*\d+|season\s*\d+|s\s*\d{1,2}|watch|video|player|stream|untitled)$/i.test(part));
+  return clean(meaningful || stripNoise(v));
 }
+
 function slugQueries(pathname) {
   const out = [];
   try {
@@ -100,19 +107,22 @@ function slugQueries(pathname) {
   return out;
 }
 function queryCandidates(provisional, meta) {
-  // Prefer the actual series title. Generic player labels ("Episode", "Episode
-  // 3", "Watch") are never provider search terms and must not beat it.
-  const raw = [meta.seriesTitle, provisional.canonicalTitle, provisional.title, meta.title,
-    ...(Array.isArray(meta.titleCandidates) ? meta.titleCandidates : []), ...slugQueries(meta.pathname)];
+  // Only the page's primary media identity is a search candidate. Do not walk
+  // every JSON-LD/recommendation title: catalogue cards can carry valid TMDB
+  // names and must never compete with the media currently being watched.
+  const primary = meta.seriesTitle || provisional.canonicalTitle || provisional.title ||
+    meta.title || (Array.isArray(meta.titleCandidates) ? meta.titleCandidates[0] : '') ||
+    slugQueries(meta.pathname)[0] || '';
+  const raw = [primary];
   const seen = new Set(); const out = []; const slugSet = new Set();
   const slugKeys = new Set(slugQueries(meta.pathname).map(x => normTitle(cleanQuery(x))));
   const expanded = [];
   for (const r of raw) {
     expanded.push(r);
-    // "Resident Evil: Afterlife - Cinejoy": the server cannot know every site's
-    // brand, so also try each side of a separator as its own title query.
-    const parts = String(r || "").split(/\s+[-\u2013\u2014|]\s+/);
-    if (parts.length > 1) expanded.push(...parts);
+    // A site suffix may follow the real title. Only the content-side segment
+    // is retried, and it still must match the provider result exactly.
+    const parts = String(r || '').split(/\s+[-\u2013\u2014|]\s+/);
+    if (parts.length > 1) expanded.push(parts[0]);
   }
   for (const r of expanded) {
     const q = cleanQuery(r);
@@ -120,10 +130,18 @@ function queryCandidates(provisional, meta) {
     if (!q || q.length < 3 || /^(?:episode(?:\s*\d+)?|watch|video|player|stream|untitled)$/i.test(q) || !k || seen.has(k)) continue;
     seen.add(k); out.push(q);
     if (slugKeys.has(k)) slugSet.add(q);
-    if (out.length >= 8) break;
+    if (out.length >= 2) break;
   }
   out.slug = slugSet;
   return out;
+}
+function exactNameMatch(row, q, fields) {
+  return fields.some(field => row?.[field] && normTitle(row[field]) === normTitle(q));
+}
+function exactYearMatch(row, yearHint, dateFields) {
+  if (!yearHint) return true;
+  const year = dateFields.map(field => Number(String(row?.[field] || '').slice(0, 4))).find(n => n > 0) || null;
+  return year === Number(yearHint);
 }
 
 async function resolveUncached(input = {}) {
@@ -157,47 +175,50 @@ async function resolveUncached(input = {}) {
   let selected = null;
   let contentType = null;
   let preloadedDetails = null;
-  // A known TMDB series id is authoritative. Resolve it directly rather than
-  // searching by a possibly generic or localized page title.
-  if (knownProvider === "tmdb" && /^[1-9]\d*$/.test(knownProviderId)) {
-    let knownType=provisional.contentType || meta.contentType;
-    knownType=knownType==='anime'?'series':knownType;
-    if (knownType==='series') knownType='tv';
-    if (knownType!=='movie' && knownType!=='tv') knownType=seriesEvidence?'tv':null;
+  // A supplied provider ID is only a candidate until its TMDB detail title
+  // matches the page's primary title. A stale/wrong ID must not lend its poster
+  // to a different watch record.
+  if (knownProvider === 'tmdb' && /^[1-9]\d*$/.test(knownProviderId)) {
+    let knownType = provisional.contentType || meta.contentType;
+    knownType = knownType === 'anime' ? 'series' : knownType;
+    if (knownType === 'series') knownType = 'tv';
+    if (knownType !== 'movie' && knownType !== 'tv') knownType = seriesEvidence ? 'tv' : null;
     if (knownType) {
-      preloadedDetails=await tmdb(`/${knownType}/${knownProviderId}?language=en-US`);
-      if (preloadedDetails && String(preloadedDetails.id)===knownProviderId) {
-        selected={id:knownProviderId};
-        contentType=knownType==='tv'?(wantsAnime?'anime':'series'):'movie';
+      const candidateDetails = await tmdb(`/${knownType}/${knownProviderId}?language=en-US`);
+      const expected = rawTitle || provisional.canonicalTitle || provisional.title || meta.title || '';
+      const names = knownType === 'movie' ? ['title', 'original_title'] : ['name', 'original_name'];
+      if (candidateDetails && String(candidateDetails.id) === knownProviderId && exactNameMatch(candidateDetails, expected, names)) {
+        preloadedDetails = candidateDetails;
+        selected = { id: knownProviderId };
+        contentType = knownType === 'tv' ? (wantsAnime ? 'anime' : 'series') : 'movie';
+      } else {
+        return null;
       }
     }
   }
-  // The page may expose the real title in ANY of several fields (h1, JSON-LD,
-  // slug, player title). Try each cleaned query in priority order and stop at
-  // the first confident TMDB match, instead of betting on a single field.
+  // Search results are accepted only for an exact primary-title/original-title
+  // match and, when known, the same release/first-air year. Similarity scores
+  // are not sufficient evidence to attach canonical artwork.
   for (const q of (selected ? [] : queries)) {
-    const [movieData,tvData]=await Promise.all([
-      preferred === "tv" ? null : tmdb(`/search/movie?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`),
-      preferred === "movie" ? null : tmdb(`/search/tv?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`)]);
-    const movie = movieData?.results?.map(x => ({ ...x, _score: scoreFor(q, x.title || x.original_title, queries.slug.has(q)) + (x.release_date ? 0.02 : 0) })).sort((a,b) => b._score-a._score)[0] || null;
-    const tvRows = (tvData?.results || []).map(x => {
-      const candidateYear = Number(String(x.first_air_date || '').slice(0,4)) || null;
-      const exactTitle = [x.name, x.original_name].some(v => v && normTitle(v) === normTitle(q));
-      let score = scoreFor(q, x.name || x.original_name, queries.slug.has(q)) + (candidateYear ? 0.02 : 0);
-      if (yearHint && candidateYear === yearHint) score += 0.18;
-      else if (yearHint && candidateYear && candidateYear !== yearHint) score = -1;
-      return { ...x, _score: score, _candidateYear: candidateYear, _exactTitle: exactTitle };
-    }).sort((a,b) => b._score-a._score);
-    // Do not guess between same-named remakes. With a year hint, only a
-    // matching first-air year is eligible; without one, require one exact-name
-    // result. Ambiguous/fuzzy matches remain unresolved and the watch can
-    // still be saved under a provisional identity.
-    const exactTvRows = tvRows.filter(x => x._exactTitle && (!yearHint || x._candidateYear === yearHint));
-    const tv = exactTvRows.length === 1 ? exactTvRows[0] : (!yearHint && exactTvRows.length > 1 ? null : (yearHint ? null : (tvRows[0]?._score >= 0.85 ? tvRows[0] : null)));
-    if (preferred === "movie" && movie && movie._score >= 0.45) { selected = movie; contentType = "movie"; }
-    else if ((preferred === "series" || preferred === "anime" || isEpisode) && tv && tv._score >= 0.45) { selected = tv; contentType = wantsAnime ? "anime" : "series"; }
-    else if (tv && tv._score >= 0.62 && (!movie || tv._score >= movie._score)) { selected = tv; contentType = wantsAnime ? "anime" : "series"; }
-    else if (movie && movie._score >= 0.62) { selected = movie; contentType = "movie"; }
+    const [movieData, tvData] = await Promise.all([
+      preferred === 'tv' || preferred === 'series' || preferred === 'anime' ? null : tmdb(`/search/movie?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`),
+      preferred === 'movie' ? null : tmdb(`/search/tv?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`)
+    ]);
+    const movieRows = (movieData?.results || []).filter(row =>
+      exactNameMatch(row, q, ['title', 'original_title']) && exactYearMatch(row, yearHint, ['release_date']));
+    const tvRows = (tvData?.results || []).filter(row =>
+      exactNameMatch(row, q, ['name', 'original_name']) && exactYearMatch(row, yearHint, ['first_air_date']));
+    const movie = movieRows.length === 1 ? movieRows[0] : null;
+    const tv = tvRows.length === 1 ? tvRows[0] : null;
+
+    if ((preferred === 'series' || preferred === 'anime' || isEpisode) && tv) {
+      selected = tv; contentType = wantsAnime ? 'anime' : 'series';
+    } else if (preferred === 'movie' && movie) {
+      selected = movie; contentType = 'movie';
+    } else if (!preferred && !isEpisode) {
+      if (movie && !tv && movieRows.length === 1) { selected = movie; contentType = 'movie'; }
+      else if (tv && !movie && tvRows.length === 1) { selected = tv; contentType = wantsAnime ? 'anime' : 'series'; }
+    }
     if (selected && contentType) { rawTitle = q; break; }
   }
   if (!selected || !contentType) return null;
@@ -222,6 +243,14 @@ async function resolveUncached(input = {}) {
     }
   }
 
+  // Confirm the detail endpoint itself agrees with the exact primary title.
+  // Search/list endpoints are never enough to authorize stored artwork.
+  if (!details) return null;
+  const detailNames = contentType === 'movie' ? ['title', 'original_title'] : ['name', 'original_name'];
+  if (!exactNameMatch(details, rawTitle, detailNames)) return null;
+  const detailYear = Number(String(details.release_date || details.first_air_date || '').slice(0, 4)) || null;
+  if (yearHint && detailYear && detailYear !== yearHint) return null;
+
   // Episode name, only when we have a confident series match AND a real
   // season+episode. TMDB is authoritative here, so this is the most reliable
   // episode-title source we have; a miss simply leaves it null and the UI
@@ -244,12 +273,13 @@ async function resolveUncached(input = {}) {
   const artworkCandidates = [
     image(details?.poster_path || selected.poster_path, "w780"),
     image(details?.backdrop_path || selected.backdrop_path, "w1280"),
-    ...((meta.imageCandidates || []).filter(Boolean))
+    ...((meta.imageCandidates || []).filter(Boolean).filter(url => !/^https:\/\/image\.tmdb\.org\/t\/p\//i.test(String(url))))
   ].filter(Boolean);
   const value = {
     eligible: true,
     metadataProvider: "tmdb",
     metadataId: String(selected.id),
+    metadataIdentityVerified: true,
     metadataYear: Number(String(details?.release_date || details?.first_air_date || "").slice(0,4)) || null,
     title: contentType === "movie" ? clean(details?.title || selected.title || rawTitle) : clean(details?.name || selected.name || rawTitle),
     canonicalTitle: contentType === "movie" ? clean(details?.title || selected.title || rawTitle) : clean(details?.name || selected.name || rawTitle),
@@ -290,9 +320,12 @@ function resolve(input={}) {
 async function recoverArtwork(entry={}) {
   const type=entry.contentType==='movie'?'movie':['series','anime'].includes(entry.contentType)?'tv':null;
   if(!type)return {artwork:null,backdrop:null};
+  const rawTitle=clean(entry.canonicalTitle||entry.title);
+  const pageTitle=clean(entry.title||entry.canonicalTitle);
+  if(!rawTitle||!pageTitle||normTitle(cleanQuery(rawTitle))!==normTitle(cleanQuery(pageTitle)))return {artwork:null,backdrop:null};
   let id=entry.metadataProvider==='tmdb'&&/^[1-9]\d*$/.test(String(entry.metadataId||''))?String(entry.metadataId):null;
   if(!id){
-    const rawTitle=clean(entry.canonicalTitle||entry.title),title=cleanQuery(rawTitle);
+    const title=cleanQuery(rawTitle);
     const year=entry.metadataYear||Number(rawTitle.match(/\b((?:19|20)\d{2})\b/)?.[1])||null;
     if(!title||/^(?:untitled|video on|episode \d+)/i.test(title))return {artwork:null,backdrop:null};
     const data=await tmdb(`/search/${type}?query=${encodeURIComponent(title)}&include_adult=false&language=en-US&page=1`);
@@ -305,6 +338,8 @@ async function recoverArtwork(entry={}) {
   }
   const details=await tmdb(`/${type}/${id}?language=en-US`);
   if(!details)return {artwork:null,backdrop:null,transient:true};
+  const detailNames=type==='movie'?['title','original_title']:['name','original_name'];
+  if(!exactNameMatch(details,rawTitle,detailNames))return {artwork:null,backdrop:null};
   // Cards use the series poster/backdrop, not a fabricated episode portrait.
   // Confirm a numbered episode exists before attaching show assets to it.
   if(type==='tv'&&entry.season!=null&&entry.episode!=null){
@@ -312,6 +347,12 @@ async function recoverArtwork(entry={}) {
     const ep=await tmdb(`/tv/${id}/season/${Number(entry.season)}/episode/${Number(entry.episode)}?language=en-US`);
     if(!ep)return {artwork:null,backdrop:null,transient:true};
   }
-  return {artwork:image(details.poster_path),backdrop:image(details.backdrop_path,'w1280')};
+  const detailTitle = clean(type==='movie' ? (details.title || details.original_title) : (details.name || details.original_name));
+  const detailYear = Number(String(details.release_date || details.first_air_date || '').slice(0,4)) || null;
+  return {
+    metadataProvider:'tmdb', metadataId:String(id), metadataYear:detailYear,
+    metadataIdentityVerified:true, canonicalTitle:detailTitle,
+    artwork:image(details.poster_path), backdrop:image(details.backdrop_path,'w1280')
+  };
 }
 module.exports = { resolve, recoverArtwork };
