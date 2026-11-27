@@ -24,6 +24,23 @@ if (process.env.SP_DISABLE_SCRAPBOOK_MAINTENANCE !== "1") {
 const metadataResolver = require("./metadata-resolver");
 const port = Number(process.env.PORT || 8787);
 
+// The relationship panel is a read-only snapshot, but the extension can ask
+// for it frequently. Reuse the same snapshot briefly so one UI poll does not
+// fan out into repeated sessions/relations/invites/users queries. Auth is
+// still checked before consulting this cache on every HTTP request.
+const RELATIONSHIP_SNAPSHOT_TTL_MS = 5000;
+const relationshipSnapshotCache = new Map();
+let relationshipSnapshotGeneration = 0;
+function invalidateRelationshipSnapshotCache() {
+  relationshipSnapshotGeneration++;
+  relationshipSnapshotCache.clear();
+}
+function pruneRelationshipSnapshotCache(now = Date.now()) {
+  for (const [key, item] of relationshipSnapshotCache) {
+    if (item.expiresAt <= now) relationshipSnapshotCache.delete(key);
+  }
+}
+
 // One live WebSocket per stable clientId. A browser tab keeps clientId in
 // sessionStorage, so a reload replaces the previous connection instead of
 // creating a second participant.
@@ -91,6 +108,7 @@ const httpServer = http.createServer(async (req, res) => {
       // claimOnly: adopt the guest Party Identity only if this account has
       // never saved one. A returning account keeps the server copy.
       const claimed=b.partyIdentity?await setPartyIdentity(user.id,b.partyIdentity,{claimOnly:true}):user;
+      invalidateRelationshipSnapshotCache();
       json(res,200,{ok:true,token:session,user:publicUser(claimed||user)}); return;
     }
 
@@ -120,6 +138,7 @@ const httpServer = http.createServer(async (req, res) => {
         user=await updateGoogleUser(user.id,{email:info.email,name:info.name});
         if(b.partyIdentity) user=await setPartyIdentity(user.id,b.partyIdentity,{claimOnly:true})||user;
       }
+      invalidateRelationshipSnapshotCache();
       const session=await createSession(user.id);
       json(res,200,{ok:true,token:session,user:publicUser(user)}); return;
     }
@@ -136,6 +155,7 @@ const httpServer = http.createServer(async (req, res) => {
       const identity={partyName:b.partyName,partyAvatar:b.partyAvatar,partyColor:b.partyColor};
       if(!b.claimOnly && !String(identity.partyName||"").trim()){json(res,400,{ok:false,error:"Party Name is required."});return;}
       const updated=await setPartyIdentity(user.id,identity,{claimOnly:!!b.claimOnly});
+      invalidateRelationshipSnapshotCache();
       json(res,200,{ok:true,user:publicUser(updated||user)}); return;
     }
 
@@ -271,6 +291,12 @@ const httpServer = http.createServer(async (req, res) => {
 
     if (path === "/api/scrapbook/relationship" && req.method === "GET") {
       const user=await requireUser(req,res); if(!user)return; const partnerId=u.searchParams.get('partnerId');
+      const cacheKey=`${user.id}:${partnerId||""}`;
+      const cacheNow=Date.now();
+      const cached=relationshipSnapshotCache.get(cacheKey);
+      if(cached && cached.expiresAt>cacheNow){json(res,200,cached.body);return;}
+      if(cached)relationshipSnapshotCache.delete(cacheKey);
+      const cacheGeneration=relationshipSnapshotGeneration;
       const relation=partnerId?await scrapbook.getRelation(user.id,partnerId):null;
       // The caller's OWN active story is reported whether or not a partnerId
       // was supplied. Without this the sidebar could not tell an ended story
@@ -283,14 +309,21 @@ const httpServer = http.createServer(async (req, res) => {
       // to someone who already had one - and the invite was then rejected
       // with a 409 the user never asked for. Same rule, evaluated early.
       const partnerActiveRow=partnerId?await scrapbook.getActiveRelationRow(partnerId):null;
-      json(res,200,{
+      const body={
         ok:true,
         relation:await scrapbook.relationView(relation),
         activeRelation:await scrapbook.relationView(activeRow),
         partnerActiveRelation:await scrapbook.relationView(partnerActiveRow),
         relations:await scrapbook.listUserRelations(user.id),
         ...invites
-      }); return;
+      };
+      // Do not repopulate a stale snapshot if a relationship write completed
+      // while this GET was still assembling its response.
+      if(cacheGeneration===relationshipSnapshotGeneration){
+        if(relationshipSnapshotCache.size>500)pruneRelationshipSnapshotCache();
+        relationshipSnapshotCache.set(cacheKey,{body,expiresAt:Date.now()+RELATIONSHIP_SNAPSHOT_TTL_MS});
+      }
+      json(res,200,body); return;
     }
 
     if (path === "/api/scrapbook/relationship/invite" && req.method === "POST") {
@@ -302,6 +335,7 @@ const httpServer = http.createServer(async (req, res) => {
       if(mineActive&&![mineActive.user1_id,mineActive.user2_id].includes(partner.id)){json(res,409,{ok:false,error:'You already have an active Our Story. End it before starting a new one.'});return;}
       if(theirsActive&&![theirsActive.user1_id,theirsActive.user2_id].includes(user.id)){json(res,409,{ok:false,error:'That account already has an active Our Story.'});return;}
       const result=await scrapbook.createInvite(user.id,partner.id);
+      invalidateRelationshipSnapshotCache();
       if(result.relation){json(res,200,{ok:true,relation:result.relation});return;}
       json(res,200,{ok:true,invite:result.invite});return;
     }
@@ -310,6 +344,7 @@ const httpServer = http.createServer(async (req, res) => {
       const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
       const result=await scrapbook.respondInvite(b.inviteId,user.id,!!b.accept);
       if(result.error){json(res,404,{ok:false,error:result.error});return;}
+      invalidateRelationshipSnapshotCache();
       json(res,200,{ok:true,relation:result.relation});return;
     }
 
@@ -331,6 +366,7 @@ const httpServer = http.createServer(async (req, res) => {
       if(!relationId){json(res,404,{ok:false,error:"You do not have an active Our Story."});return;}
       const result=await scrapbook.closeRelation(relationId,user.id,mode);
       if(result.error){json(res,404,{ok:false,error:result.error});return;}
+      invalidateRelationshipSnapshotCache();
       json(res,200,{ok:true,relation:result.relation}); return;
     }
 
@@ -341,6 +377,7 @@ const httpServer = http.createServer(async (req, res) => {
       if(!b.relationId){json(res,400,{ok:false,error:"Choose a story to reopen."});return;}
       const result=await scrapbook.reopenRelation(b.relationId,user.id);
       if(result.error){json(res,409,{ok:false,error:result.error});return;}
+      invalidateRelationshipSnapshotCache();
       json(res,200,{ok:true,relation:result.relation}); return;
     }
 
