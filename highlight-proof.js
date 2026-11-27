@@ -76,4 +76,64 @@ function verifyHighlightInteraction(event, proof = event?.highlightInteractionPr
   const a = Buffer.from(expected), b = Buffer.from(proof);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
-module.exports = { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction };
+
+function roomStartFields(input) {
+  const participantMap = new Map();
+  for (const value of Array.isArray(input?.participantSnapshot) ? input.participantSnapshot : []) {
+    const clientId = String(value?.clientId || value?.id || "").trim().slice(0,128);
+    if (!clientId || participantMap.has(clientId)) continue;
+    const accountId = value?.accountId == null || value.accountId === ""
+      ? null : String(value.accountId).trim().slice(0,128) || null;
+    participantMap.set(clientId, { clientId, accountId });
+  }
+  const participantSnapshot = [...participantMap.values()].sort((a,b) => a.clientId.localeCompare(b.clientId));
+  const unique = values => [...new Set((Array.isArray(values) ? values : [])
+    .map(value => String(value == null ? "" : value).trim().slice(0, 128)).filter(Boolean))].sort();
+  const fields = {
+    version: 1,
+    room: String(input?.room || "").slice(0, 80),
+    consentRequestId: String(input?.consentRequestId || "").slice(0, 100),
+    captureRequestId: String(input?.captureRequestId || "").slice(0, 100),
+    initiatorClientId: String(input?.initiatorClientId || "").slice(0, 128),
+    initiatorAccountId: input?.initiatorAccountId == null ? null : String(input.initiatorAccountId).slice(0, 128),
+    mediaId: String(input?.mediaId || "").slice(0, 240),
+    approvedAt: Number(input?.approvedAt) || 0,
+    participantSnapshot,
+    participantClientIds: participantSnapshot.map(item => item.clientId),
+    participantAccountIds: unique(participantSnapshot.map(item => item.accountId))
+  };
+  return fields;
+}
+function signHighlightRoomStartProof(input) {
+  const key = signingKey("room-start");
+  if (!key) return null;
+  const fields = roomStartFields(input);
+  if (!fields.room || !fields.consentRequestId || !/^hl_[A-Za-z0-9_-]{8,96}$/.test(fields.captureRequestId) ||
+      !fields.initiatorClientId || !fields.mediaId || !fields.approvedAt ||
+      !fields.participantClientIds.includes(fields.initiatorClientId) ||
+      !fields.participantSnapshot.length || fields.participantSnapshot.length !== fields.participantClientIds.length) return null;
+  const body = Buffer.from(JSON.stringify(stable(fields))).toString("base64url");
+  const signature = crypto.createHmac("sha256", key).update(body).digest("base64url");
+  return `v1.${body}.${signature}`;
+}
+function verifyHighlightRoomStartProof(proof) {
+  const key = signingKey("room-start");
+  if (!key || typeof proof !== "string" || proof.length > 24000) return null;
+  const parts = proof.split(".");
+  if (parts.length !== 3 || parts[0] !== "v1") return null;
+  let parsed;
+  try { parsed = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")); }
+  catch { return null; }
+  const fields = roomStartFields(parsed);
+  const canonicalBody = Buffer.from(JSON.stringify(stable(fields))).toString("base64url");
+  if (canonicalBody !== parts[1] || !fields.room || !fields.consentRequestId ||
+      !/^hl_[A-Za-z0-9_-]{8,96}$/.test(fields.captureRequestId) || !fields.initiatorClientId ||
+      !fields.mediaId || !fields.approvedAt || !fields.participantClientIds.includes(fields.initiatorClientId) ||
+      !fields.participantSnapshot.length || fields.participantSnapshot.length !== fields.participantClientIds.length) return null;
+  const expected = crypto.createHmac("sha256", key).update(parts[1]).digest("base64url");
+  const a = Buffer.from(expected), b = Buffer.from(parts[2]);
+  return a.length === b.length && crypto.timingSafeEqual(a, b) ? fields : null;
+}
+
+module.exports = { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction,
+  signHighlightRoomStartProof, verifyHighlightRoomStartProof };

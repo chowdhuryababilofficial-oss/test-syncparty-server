@@ -5,7 +5,8 @@ const fake = require('./fake-supabase');
 const supabasePath = require.resolve('../supabase');
 require.cache[supabasePath] = { id:supabasePath, filename:supabasePath, loaded:true, exports:fake };
 for (const name of ['../auth-store','../scrapbook-store']) delete require.cache[require.resolve(name)];
-const { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction } = require('../highlight-proof');
+const { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction,
+  signHighlightRoomStartProof, verifyHighlightRoomStartProof } = require('../highlight-proof');
 const store = require('../scrapbook-store');
 function makeMessage(messageId='message-1', authorId='member-a') {
   const mediaSnapshot = { mediaId:'got-s3e9', sourceKey:'got-s3e9', title:'Game of Thrones', platform:'netflix', season:3, episode:9, positionSeconds:2536, durationSeconds:3500, paused:false, artwork:null, sourceUrl:'https://www.netflix.com/title/123' };
@@ -34,6 +35,26 @@ function makeInteraction(type='quick-reaction', fields={}) {
     highlightInteractionProof:signHighlightInteraction(signed)
   };
 }
+
+function makeApprovedLiveHighlight(requestId='hl_live_approved_123', options={}) {
+  const input = makeHighlight(requestId);
+  const consentRequestId = options.consentRequestId || 'hl_room_consent_approved_123';
+  Object.assign(input, {
+    captureMode:'ongoing', relationId:'rel-a-b', createdByAccountId:'user-a',
+    highlightRoom:'ROOM01', roomConsentVersion:1, roomConsentRequestId:consentRequestId
+  });
+  input.roomConsentProof = signHighlightRoomStartProof({
+    room:'ROOM01', consentRequestId, captureRequestId:requestId,
+    initiatorClientId:'member-a', initiatorAccountId:'user-a', mediaId:'got-s3e9',
+    approvedAt:Date.now(),
+    participantSnapshot:(options.participantClientIds || ['member-a','member-b','member-c']).map((clientId,index) => ({
+      clientId,
+      accountId:(options.participantAccountIds || ['user-a','user-b','user-c'])[index] || null
+    }))
+  });
+  return input;
+}
+
 function makeHighlight(requestId='hl_123456789abc') {
   const message=makeMessage(); message.segmentIndex=0;
   const interactionEvents = [
@@ -55,6 +76,18 @@ function makeHighlight(requestId='hl_123456789abc') {
   const interactionProofInput = {kind:'reaction',eventId:verifiedInteraction.eventId,highlightRoom:'ROOM01',id:verifiedInteraction.actorId,actorAccountId:verifiedInteraction.actorAccountId,name:verifiedInteraction.actorName,avatar:verifiedInteraction.actorAvatar,sentAt:verifiedInteraction.sentAt,highlightConsent:true,emoji:verifiedInteraction.emoji};
   assert.strictEqual(verifyHighlightInteraction(interactionProofInput,verifiedInteraction.highlightInteractionProof),true,'relay signature verifies for a consented reaction event');
   assert.strictEqual(verifyHighlightInteraction({...interactionProofInput,emoji:'💀'},verifiedInteraction.highlightInteractionProof),false,'relay signature rejects a tampered reaction event');
+  const roomProof = signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:'hl_room_consent_proof_123',
+    captureRequestId:'hl_capture_proof_123', initiatorClientId:'client-a', initiatorAccountId:'user-a',
+    mediaId:'got-s3e9', approvedAt:Date.now(), participantSnapshot:[
+      {clientId:'client-a',accountId:'user-a'},{clientId:'client-b',accountId:'user-b'}
+    ] });
+  assert(verifyHighlightRoomStartProof(roomProof)?.participantAccountIds.includes('user-b'),
+    'relay approval proof cryptographically records the unanimous pair membership');
+  assert.deepStrictEqual(verifyHighlightRoomStartProof(roomProof)?.participantSnapshot, [
+    {clientId:'client-a',accountId:'user-a'},{clientId:'client-b',accountId:'user-b'}
+  ], 'the signed approval preserves exact client-to-account identity pairs');
+  assert.strictEqual(verifyHighlightRoomStartProof(roomProof + 'x'),null,
+    'tampering with the room approval proof is rejected');
   const forged=makeHighlight('hl_forged12345'); forged.messages[0].highlightProof='v1.forged';
   assert.throws(()=>store.normalizeHighlightRecord(forged),/valid relay-issued/,'forged opt-in is rejected');
   const mixedMedia=makeHighlight('hl_mixedmedia123');
@@ -112,6 +145,7 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.strictEqual((await store.listHighlights('user-a','personal')).length,1);
   assert.strictEqual((await store.listHighlights('user-b','personal')).length,0,'private record is not visible to another account');
   fake.tables.relations.push({id:'rel-a-b',user1_id:'user-a',user2_id:'user-b',created_at:Date.now(),accepted_at:Date.now(),archived_at:null,ended_at:null});
+
   const shared=await store.shareHighlight('user-a',first.highlight.id);
   assert.strictEqual(shared.ok,true);
   assert.strictEqual(shared.highlight.scope,'shared');
@@ -241,5 +275,82 @@ function makeHighlight(requestId='hl_123456789abc') {
     if (previousToken == null) delete process.env.TMDB_API_TOKEN;
     else process.env.TMDB_API_TOKEN = previousToken;
   }
+  // An ongoing capture without the relay's unanimous room-start proof is
+  // rejected at the persistence boundary, even when it requests personal scope.
+  const liveWithoutApproval = {
+    ...makeHighlight('hl_live_without_approval_123'), captureMode:'ongoing', relationId:null,
+    createdByAccountId:'user-a', highlightRoom:'ROOM01', roomConsentVersion:1,
+    roomConsentRequestId:'hl_room_consent_without_approval_123'
+  };
+  await assert.rejects(() => store.createHighlight('user-a', liveWithoutApproval), error => error.status === 403,
+    'the API refuses to persist a live Highlight without unanimous in-room proof');
+  assert.strictEqual((await store.listHighlights('user-a','personal')).some(row=>row.requestId===liveWithoutApproval.requestId), false,
+    'a missing approval cannot leave a cloud personal or shared record');
+
+  // Even a legacy personal live row cannot be moved into Our Story through
+  // the manual Share endpoint if it has no unanimous room proof.
+  fake.tables.scrapbook_highlights.push({
+    id:'legacy-live-no-proof',user_id:'user-a',scope:'personal',relation_id:null,
+    request_id:'hl_legacy_live_no_proof_123',data:{...liveWithoutApproval,requestId:'hl_legacy_live_no_proof_123'},
+    created_at:Date.now(),updated_at:Date.now(),deleted_at:null
+  });
+  const blockedShare = await store.shareHighlight('user-a','legacy-live-no-proof');
+  assert.strictEqual(blockedShare.ok, false, 'manual Share cannot bypass the room approval requirement');
+  assert.strictEqual(blockedShare.status, 403);
+
+  const liveApprovalMissingPartner = makeApprovedLiveHighlight('hl_live_missing_partner_123', {
+    participantClientIds:['member-a','member-c'], participantAccountIds:['user-a','user-c']
+  });
+  const blockedPair = await store.createHighlight('user-a', liveApprovalMissingPartner);
+  assert.strictEqual(blockedPair.shared, false, 'a signed room approval without the Our Story partner is not enough');
+  assert.strictEqual(blockedPair.sharedReason, 'room-consent-required');
+
+  const approvedLive = makeApprovedLiveHighlight('hl_live_approved_pair_123');
+  const lateGuestMessage = makeMessage('message-late-guest','member-d');
+  lateGuestMessage.authorAccountId = 'user-d';
+  lateGuestMessage.name = lateGuestMessage.authorName = 'Late guest';
+  lateGuestMessage.highlightProof = signHighlightMessage(lateGuestMessage);
+  approvedLive.messages.push(lateGuestMessage);
+  const lateGuestInteraction = {
+    eventId:'event-late-guest', type:'quick-reaction', actorId:'member-d', actorAccountId:'user-d',
+    actorName:'Late guest', actorAvatar:'🐱', sentAt:Date.now(), positionSeconds:2538,
+    segmentIndex:0, highlightConsent:true, highlightRoom:'ROOM01', emoji:'🔥',
+    highlightInteractionProof:signHighlightInteraction({kind:'reaction',eventId:'event-late-guest',highlightRoom:'ROOM01',
+      id:'member-d',actorAccountId:'user-d',name:'Late guest',avatar:'🐱',sentAt:Date.now(),highlightConsent:true,emoji:'🔥'})
+  };
+  approvedLive.interactionEvents.push(lateGuestInteraction);
+  const approvedShared = await store.createHighlight('user-a', approvedLive);
+  assert.strictEqual(approvedShared.shared, true, 'a valid relay-signed unanimous approval permits one shared live record');
+  assert.strictEqual(approvedShared.highlight.data.roomConsentVersion, 1, 'approval evidence is persisted with the Highlight');
+  assert.strictEqual(approvedShared.highlight.data.roomConsentProof, undefined,
+    'the private relay approval token and its full participant snapshot are not exposed to scrapbook viewers');
+  assert(!approvedShared.highlight.data.messages.some(message=>message.authorId==='member-d'),
+    'server persistence excludes signed messages from a connection outside the approved participant snapshot');
+  assert(!approvedShared.highlight.data.interactionEvents.some(event=>event.actorId==='member-d'),
+    'server persistence excludes signed interaction events from a connection outside the approved participant snapshot');
+  const approvedRetry = await store.createHighlight('user-a', approvedLive);
+  assert.strictEqual(approvedRetry.duplicate, true, 'retry reuses the same approved shared Highlight');
+
+  const resumedLive = makeApprovedLiveHighlight('hl_live_resumed_identity_123');
+  const originalResumeProof = resumedLive.roomConsentProof;
+  resumedLive.roomConsentRequestId = 'hl_room_resume_round_123';
+  const resumedProof = signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:'hl_room_resume_round_123',
+    captureRequestId:resumedLive.requestId, initiatorClientId:'member-a', initiatorAccountId:'user-a',
+    mediaId:'got-s3e9', approvedAt:Date.now(), participantSnapshot:[
+      {clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'}
+    ] });
+  resumedLive.roomConsentProof = resumedProof;
+  resumedLive.roomConsentApprovals = [originalResumeProof, resumedProof];
+  const switchedAccountMessage = makeMessage('message-switched-account','member-b');
+  switchedAccountMessage.authorAccountId = 'user-c';
+  switchedAccountMessage.highlightProof = signHighlightMessage(switchedAccountMessage);
+  resumedLive.messages.push(switchedAccountMessage);
+  const resumedResult = await store.createHighlight('user-a', resumedLive);
+  assert(!resumedResult.highlight.data.messages.some(message => message.messageId === 'message-switched-account'),
+    'a stable client ID cannot switch accounts and inject messages into an earlier approved capture');
+  assert.strictEqual((await store.listHighlights('user-b','shared')).filter(row=>row.requestId==='hl_live_approved_pair_123').length,1,
+    'the partner sees exactly one record after an approved capture and retry');
+
+
   console.log('Highlights store tests: PASS (forged message/event consent, interaction signatures, quick/message reactions, typing, seek history, idempotency, private ownership, explicit and automatic Our Story sharing, retry repair, deletion, TMDB artwork recovery)');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const { getSupabaseAdmin } = require("./supabase");
 const { publicUser } = require("./auth-store");
-const { verifyHighlightMessage, verifyHighlightInteraction } = require("./highlight-proof");
+const { verifyHighlightMessage, verifyHighlightInteraction, verifyHighlightRoomStartProof } = require("./highlight-proof");
 
 function id(prefix = "id") {
   return `${prefix}_${crypto.randomBytes(9).toString("hex")}`;
@@ -848,6 +848,10 @@ function normalizeHighlightRecord(input) {
       highlightInteractionProof:String(event.highlightInteractionProof)
     };
   }).sort((a, b) => a.sentAt - b.sentAt);
+  const highlightRoom = highlightText(input.highlightRoom || captureRoom, 80) || null;
+  if (input.captureMode === "ongoing" && captureRoom && highlightRoom !== captureRoom) {
+    throw Object.assign(new Error("A live Highlight approval cannot be used with messages from another room."), { status:403 });
+  }
   const createdAt = Math.max(0, Number(input.createdAt) || now());
   return {
     requestId,
@@ -873,14 +877,30 @@ function normalizeHighlightRecord(input) {
     },
     segments, messages, playbackEvents, interactionEvents, createdAt,
     createdBy: highlightText(input.createdBy, 128) || null,
+    createdByAccountId: highlightText(input.createdByAccountId, 128) || null,
     createdByName: highlightText(input.createdByName, 24) || null,
+    highlightRoom,
+    roomConsentVersion: Number(input.roomConsentVersion) === 1 ? 1 : null,
+    roomConsentRequestId: highlightText(input.roomConsentRequestId, 100) || null,
+    roomConsentProof: typeof input.roomConsentProof === "string" ? input.roomConsentProof.slice(0, 24000) : null,
+    roomConsentApprovals: (Array.isArray(input.roomConsentApprovals) ? input.roomConsentApprovals : [])
+      .filter(value => typeof value === "string" && value.startsWith("v1.")).slice(0,32).map(value => value.slice(0,24000)),
+    relationId: highlightText(input.relationId, 128) || null,
     captureMode: input.captureMode === "ongoing" ? "ongoing" : "historical"
   };
 }
 function highlightRowView(row) {
+  const data = row.data && typeof row.data === "object" ? { ...row.data } : {};
+  // The relay-signed room approval remains server-side. It contains the full
+  // approved connection snapshot and is only needed for trusted future checks
+  // such as manual share; do not disclose that token to scrapbook viewers.
+  delete data.roomConsentProof;
+  delete data.roomConsentApprovals;
+  delete data.roomConsentParticipants;
+  delete data.roomConsentParticipantIds;
   return {
     id: row.id, ownerId: row.user_id, scope: row.scope, relationId: row.relation_id || null,
-    requestId: row.request_id, data: row.data || {}, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0)
+    requestId: row.request_id, data, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0)
   };
 }
 async function resolveHighlightArtwork(record) {
@@ -955,10 +975,48 @@ function filterHighlightDataForRelation(data, relation) {
 }
 async function createHighlight(userId, input) {
   const record = normalizeHighlightRecord(input);
-  await resolveHighlightArtwork(record);
-  const sb = getSupabaseAdmin();
   const ownerId = String(userId);
   const requestedRelationId = highlightText(input?.relationId, 128);
+  let roomApproval = null;
+  let roomApprovals = [];
+  if (record.captureMode === "ongoing") {
+    const proofValues = record.roomConsentApprovals.length
+      ? record.roomConsentApprovals : [record.roomConsentProof].filter(Boolean);
+    roomApprovals = proofValues.map(verifyHighlightRoomStartProof);
+    roomApproval = roomApprovals.at(-1) || null;
+    const approvalsValid = roomApprovals.length > 0 && roomApprovals.length === proofValues.length &&
+      roomApprovals.length <= 32 && new Set(roomApprovals.map(item => item.consentRequestId)).size === roomApprovals.length &&
+      roomApprovals.every(item => item &&
+        item.room === String(record.highlightRoom || "") &&
+        item.captureRequestId === String(record.requestId) &&
+        item.initiatorClientId === String(record.createdBy || "") &&
+        item.initiatorAccountId === ownerId &&
+        item.mediaId === String(record.media?.mediaId || "") &&
+        item.participantClientIds.includes(String(record.createdBy || "")) &&
+        item.participantAccountIds.includes(ownerId));
+    const validRoomApproval = approvalsValid && roomApproval &&
+      roomApproval.consentRequestId === String(record.roomConsentRequestId || "") &&
+      String(record.createdByAccountId || "") === ownerId && record.roomConsentVersion === 1;
+    if (!validRoomApproval) {
+      throw Object.assign(new Error("A live Highlight requires unanimous in-room approval before it can be saved."), { status:403 });
+    }
+    // Authorization is segment-scoped. A resumed capture keeps events from
+    // earlier approved rounds, but each event must match a signed client+account
+    // pair from at least one round. This prevents clientId reuse after an
+    // account switch from importing the new account's messages.
+    const approvedIdentities = new Set(roomApprovals.flatMap(item =>
+      item.participantSnapshot.map(participant => `${participant.clientId}\u0000${participant.accountId || ""}`)));
+    const isApprovedIdentity = (clientId, accountId) => approvedIdentities.has(
+      `${String(clientId || "")}\u0000${String(accountId || "")}`);
+    record.messages = record.messages.filter(message =>
+      isApprovedIdentity(message.authorId, message.authorAccountId));
+    record.playbackEvents = record.playbackEvents.filter(event =>
+      isApprovedIdentity(event.actorId, event.actorAccountId));
+    record.interactionEvents = record.interactionEvents.filter(event =>
+      isApprovedIdentity(event.actorId, event.actorAccountId));
+  }
+  await resolveHighlightArtwork(record);
+  const sb = getSupabaseAdmin();
   let existing = await q(sb.from("scrapbook_highlights").select("*").eq("user_id", ownerId).eq("request_id", record.requestId).maybeSingle());
   let row = existing;
   let duplicate = !!existing;
@@ -966,14 +1024,24 @@ async function createHighlight(userId, input) {
   // A Highlight captured for an active Our Story is stored ONCE in shared
   // scope. It must not first create a personal row and then copy itself.
   let activeRelation = null;
+  let sharingBlockedReason = null;
   if (requestedRelationId) {
     const candidate = await getActiveRelationRow(ownerId);
     if (candidate && String(candidate.id) === requestedRelationId && isActiveRelationRow(candidate)) {
       activeRelation = candidate;
     }
   }
+  if (activeRelation && record.captureMode === "ongoing") {
+    const pairMembers = [String(activeRelation.user1_id), String(activeRelation.user2_id)];
+    const approvedPairPresent = roomApproval && pairMembers.every(member => roomApproval.participantAccountIds.includes(member));
+    if (!approvedPairPresent) {
+      activeRelation = null;
+      sharingBlockedReason = "room-consent-required";
+    }
+  }
   const targetScope = activeRelation ? "shared" : "personal";
   const targetRelationId = activeRelation ? requestedRelationId : null;
+  record.relationId = targetRelationId;
   if (activeRelation) {
     // Our Story is a two-person memory space, even when the watch room has
     // additional guests. A third participant's consent to private Highlights
@@ -1044,7 +1112,7 @@ async function createHighlight(userId, input) {
   return {
     highlight:view, duplicate, shared:row.scope === "shared",
     sharedHighlight:row.scope === "shared" ? view : null,
-    sharedReason:requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null
+    sharedReason:sharingBlockedReason || (requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null)
   };
 }
 async function listHighlights(userId, scope = "personal") {
@@ -1093,6 +1161,27 @@ async function shareHighlight(userId, highlightId) {
   if (row.scope === "shared") return { ok:true, duplicate:true, highlight:highlightRowView(row) };
   const relation = await getActiveRelationRow(userId);
   if (!relation || !isActiveRelationRow(relation)) return { ok:false, status:409, error:"An active Our Story is required to share a Highlight." };
+  if (row.data?.captureMode === "ongoing") {
+    const proofValues = Array.isArray(row.data.roomConsentApprovals) && row.data.roomConsentApprovals.length
+      ? row.data.roomConsentApprovals : [row.data.roomConsentProof].filter(Boolean);
+    const approvals = proofValues.map(verifyHighlightRoomStartProof);
+    const approval = approvals.at(-1) || null;
+    const pairMembers = [String(relation.user1_id), String(relation.user2_id)];
+    const allPairMembersApproved = new Set(approvals.flatMap(item => item?.participantAccountIds || []));
+    const valid = approval && approvals.length === proofValues.length && approvals.length <= 32 &&
+      new Set(approvals.map(item => item?.consentRequestId)).size === approvals.length &&
+      approvals.every(item => item && item.captureRequestId === String(row.request_id) &&
+        item.room === String(row.data.highlightRoom || "") &&
+        item.initiatorAccountId === String(userId) &&
+        item.initiatorClientId === String(row.data.createdBy || "") &&
+        item.mediaId === String(row.data.media?.mediaId || "")) &&
+      approval.consentRequestId === String(row.data.roomConsentRequestId || "") &&
+      String(row.data.createdByAccountId || "") === String(userId) &&
+      pairMembers.every(member => allPairMembersApproved.has(member));
+    if (!valid || Number(row.data.roomConsentVersion) !== 1) {
+      return { ok:false, status:403, error:"Live Highlights require unanimous in-room approval before they can be shared to Our Story." };
+    }
+  }
   const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
     .update(`${String(userId)}|${row.request_id}|${relation.id}`).digest("hex").slice(0, 48);
   const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")

@@ -3,7 +3,9 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { normalizeEmail, createEmailUser, authenticateEmail, getUserById, getGoogleUser, createGoogleUser, updateGoogleUser, createSession, resolveSession, revokeSession, publicUser, setPartyIdentity, getAccountPreferences, setQuickReactions, markNotificationsRead } = require("./auth-store");
 const scrapbook = require("./scrapbook-store");
-const { signHighlightMessage, signHighlightInteraction } = require("./highlight-proof");
+const { signHighlightMessage, signHighlightInteraction, signHighlightRoomStartProof } = require("./highlight-proof");
+const { createHighlightConsentCoordinator } = require("./highlight-consent");
+const { resolveRoomAccount } = require("./room-auth");
 
 // Scrapbook maintenance (purge of removed memories past their 30-day restore
 // window, removal-request expiry, ledger compaction): on boot, every 6 hours
@@ -466,9 +468,10 @@ function broadcast(room, o, skip = null) {
   const set = rooms.get(room); if (!set) return;
   for (const ws of set) if (ws !== skip) send(ws, o);
 }
-function sanitizeProfile(p) {
+function sanitizeProfile(p, verifiedAccountId = null) {
   return {
-    accountId: p?.accountId ? String(p.accountId).slice(0, 128) : null,
+    // Account identity is server-verified at room join; never trust message profile updates.
+    accountId: verifiedAccountId ? String(verifiedAccountId).slice(0, 128) : null,
     name: String(p?.name || "Guest").slice(0, 24),
     avatar: String(p?.avatar || "🙂").slice(0, 4),
     color: String(p?.color || "#54a0ff").slice(0, 16)
@@ -538,6 +541,7 @@ function announceLeft(room, id, name, event = "left") {
   presenceNotice(room, id, name, event);
 }
 function startDeparture(room, id, s, navigation = false) {
+  highlightStartCoordinator.membershipChanged(room, "participant-disconnected", id);
   const key = `${room}|${id}`;
   if (pendingDepartures.has(key)) return;
   const record = { ...transitionPeerRecord(s), reconnecting: true };
@@ -586,6 +590,63 @@ function broadcastPeers(room) {
   const peers = [...byId.values()];
   broadcast(room, { type: "peers", peers, count: peers.filter(peer => peer.connected).length, memberCount: peers.length });
 }
+
+// A live Highlight starts only after every currently connected room member has
+// explicitly opted in (or already has a saved opt-in). The relay owns the
+// participant snapshot and vote tally; clients cannot start capture themselves.
+const highlightStartCoordinator = createHighlightConsentCoordinator({
+  getParticipants(room) {
+    const result = [];
+    for (const ws of rooms.get(room) || []) {
+      const s = clients.get(ws);
+      if (!s || s.room !== room || ws.readyState !== 1 || clientSockets.get(s.clientId) !== ws) continue;
+      // A prior /highlights opt-in only covers that participant's content.
+      // Room-start approval is separate and must have been explicitly granted
+      // in an earlier in-room consent prompt.
+      result.push({ id:s.clientId || s.id, accountId:s.profile?.accountId || null,
+        name:s.profile?.name || "Guest", consent:s.highlightConsent === true && s.highlightStartConsent === true });
+    }
+    return result;
+  },
+  broadcast(room, payload) {
+    broadcast(room, { type:"message", payload });
+  },
+  onApproved(room, participantIds, details = {}) {
+    const required = new Set(participantIds);
+    const live = new Map();
+    for (const ws of rooms.get(room) || []) {
+      const s = clients.get(ws);
+      const id = s?.clientId || s?.id;
+      if (!s || s.room !== room || ws.readyState !== 1 || clientSockets.get(id) !== ws) continue;
+      live.set(id, { ws, state:s });
+    }
+    // Verify the full snapshot before mutating any connection. A partial write
+    // here would silently remember consent for members of a failed round.
+    if (!required.size || [...required].some(id => !live.has(id))) return false;
+    const initiator = live.get(String(details.initiatorId || ""))?.state;
+    if (!initiator) return false;
+    const participants = [...required].map(id => ({ id, state:live.get(id).state }));
+    const roomConsentProof = signHighlightRoomStartProof({
+      room,
+      consentRequestId:details.requestId,
+      captureRequestId:details.captureRequestId,
+      initiatorClientId:String(details.initiatorId),
+      initiatorAccountId:initiator.profile?.accountId || null,
+      mediaId:details.media?.mediaId,
+      approvedAt:Date.now(),
+      participantSnapshot:participants.map(item => ({
+        clientId:item.id, accountId:item.state.profile?.accountId || null
+      }))
+    });
+    if (!roomConsentProof) return false;
+    for (const { state } of participants) {
+      state.highlightConsent = true;
+      state.highlightStartConsent = true;
+    }
+    broadcastPeers(room);
+    return { roomConsentProof };
+  }
+});
 // Commands advance revision; snapshots advance sequence. A follower's
 // heartbeat cannot take over the timeline or undo a play/pause/seek intent.
 function playbackClock() { return Number(process.hrtime.bigint())/1000000; }
@@ -880,6 +941,7 @@ function detachSocket(ws, announce = true, removeClient = true, explicit = false
     rooms.get(room).delete(ws);
     if (gracefulNavigation && announce) startDeparture(room, stableId, s, true);
     if (explicit) {
+      highlightStartCoordinator.membershipChanged(room, "participant-left", stableId);
       clearPendingDeparture(room,stableId);
       forgetMember(room,stableId);
       releasePlaybackHold(room,stableId);
@@ -924,7 +986,7 @@ wss.on("connection", ws => {
   ws.on("pong", () => { ws.isAlive = true; });
   send(ws, { type: "system", text: "SyncParty connected." });
 
-  ws.on("message", raw => {
+  ws.on("message", async raw => {
     let m; try { m = JSON.parse(raw); } catch { return; }
     const s = clients.get(ws); if (!s) return;
 
@@ -933,6 +995,16 @@ wss.on("connection", ws => {
     if (m.type === "ping") { send(ws, { type: "pong", t: m.t || Date.now() }); return; }
 
     if (m.type === "join") {
+      if (s.joinPending) return;
+      s.joinPending = true;
+      const requestedAccountId = String(m.profile?.accountId || "").trim().slice(0,128);
+      const roomIdentity = await resolveRoomAccount(m.profile, m.accountToken, resolveSession);
+      if (ws.readyState !== 1 || clients.get(ws) !== s) return;
+      s.joinPending = false;
+      s.authenticatedAccountId = roomIdentity.accountId;
+      if (requestedAccountId && !roomIdentity.verified) {
+        send(ws, { type:"room-auth-warning", reason:roomIdentity.reason });
+      }
       const room = norm(m.room); if (room.length !== 6) return;
       const requestedId = String(m.clientId || "").trim().slice(0, 128);
       // Bind identity once per socket. Repeated join cannot leave an old map
@@ -962,8 +1034,9 @@ wss.on("connection", ws => {
       s.id = s.clientId || s.id;
       s.pageKey = String(m.pageKey || "");
       s.pageUrl = normalizeUrl(m.pageUrl);
-      s.profile = sanitizeProfile(m.profile);
+      s.profile = sanitizeProfile(m.profile, s.authenticatedAccountId);
       s.highlightConsent = m.highlightConsent === true;
+      s.highlightStartConsent = m.highlightStartConsent === true;
       s.syncProtocol = Number(m.syncProtocol) || 1;
       const playback = playbackFor(room,s.syncProtocol >= 2);
       if (playback) {
@@ -986,6 +1059,9 @@ wss.on("connection", ws => {
       const wasEmpty = set.size === 0;
       if (!roomTargets.has(room) && s.pageUrl) roomTargets.set(room, s.pageUrl);
       set.add(ws);
+      if (!repeatedJoin && !replacedLiveSocket) {
+        highlightStartCoordinator.membershipChanged(room, "participant-joined");
+      }
 
       if (existingTransition && !repeatedJoin) {
         // A reconnecting tab must prove readiness again on its newly loaded page;
@@ -1022,12 +1098,56 @@ wss.on("connection", ws => {
       if (kind === "peer-connection") return;
       const roomWideKinds = new Set([
         "chat", "sticker", "typing", "presence", "profile",
-        "messageReaction", "reaction", "buffering", "system", "navigate", "transition-ready", "scrapbook-watch-state", "highlight-consent", "highlight-seek"
+        "messageReaction", "reaction", "buffering", "system", "navigate", "transition-ready", "scrapbook-watch-state", "highlight-consent", "highlight-seek",
+        "highlight-start-request", "highlight-start-vote", "highlight-start-finish"
       ]);
       if (!roomWideKinds.has(kind) && p.pageKey && s.pageKey && p.pageKey !== s.pageKey) return;
       if ((kind === "sync" || kind === "buffering") && handlePlaybackMessage(ws,s,p)) return;
+      if (kind === "highlight-start-request") {
+        const requestId = String(p.requestId || "").slice(0, 100);
+        const result = highlightStartCoordinator.request(s.room, s.clientId || s.id, {
+          requestId,
+          captureRequestId:p.captureRequestId,
+          media: {
+            mediaId:p.media?.mediaId,
+            title:p.media?.title,
+            positionSeconds:p.media?.positionSeconds
+          },
+          resumeExisting:p.resumeExisting === true
+        });
+        if (!result.ok) {
+          const responseKind = result.reason === "busy" || result.reason === "capture-active" ? "highlight-start-busy" : "highlight-start-rejected";
+          send(ws, { type:"message", payload:{ kind:responseKind, requestId, reason:result.reason || "request-rejected" } });
+        }
+        return;
+      }
+      if (kind === "highlight-start-vote") {
+        // A single positive vote is provisional. The coordinator's unanimous
+        // onApproved callback is the only place that remembers room consent
+        // for every participant; cancelled rounds leave no partial opt-ins.
+        highlightStartCoordinator.vote(s.room, s.clientId || s.id, p.requestId, p.accepted === true);
+        return;
+      }
+      if (kind === "highlight-start-finish") {
+        // Only the initiator's socket can release the room's active capture.
+        highlightStartCoordinator.finish(s.room, s.clientId || s.id, p.captureRequestId);
+        return;
+      }
+      // These are server-to-client notifications, never client commands.
+      if (kind.startsWith("highlight-start-")) return;
       if (kind === "highlight-consent") {
         s.highlightConsent = p.enabled === true;
+        if (!s.highlightConsent) s.highlightStartConsent = false;
+        highlightStartCoordinator.updateConsent(s.room, s.clientId || s.id, s.highlightConsent);
+        broadcastPeers(s.room);
+        return;
+      }
+      if (kind === "highlight-room-consent") {
+        // Restore this socket's own persisted preference after an account
+        // switch. A positive update never counts as a vote in a pending round;
+        // only highlight-start-vote can approve that specific request.
+        s.highlightStartConsent = p.enabled === true;
+        highlightStartCoordinator.updateConsent(s.room, s.clientId || s.id, s.highlightConsent && s.highlightStartConsent);
         broadcastPeers(s.room);
         return;
       }
@@ -1052,14 +1172,14 @@ wss.on("connection", ws => {
           releasePlaybackHold(s.room,s.clientId,"autoplay");
         }
         t.ready.add(s.clientId);
-        const liveProfile = sanitizeProfile(p);
+        const liveProfile = sanitizeProfile(p, s.authenticatedAccountId);
         t.participants.set(s.clientId, liveProfile);
         broadcastPeers(s.room);
         maybeReleaseTransition(s.room);
         return;
       }
 
-      const profile = sanitizeProfile(p);
+      const profile = sanitizeProfile(p, s.authenticatedAccountId);
       if (kind === "profile" || kind === "presence" || kind === "chat" || kind === "sticker") s.profile = profile;
 
       const outgoingPayload = {
@@ -1082,6 +1202,8 @@ wss.on("connection", ws => {
         transitionId: kind === "navigate" ? activeTransition(s.room)?.id : p.transitionId,
         url: kind === "navigate" ? normalizeUrl(p.url) : p.url,
         id: s.clientId || s.id,
+        // Never forward a client-claimed accountId from the raw payload.
+        accountId: s.profile?.accountId || null,
         name: profile.name,
         avatar: profile.avatar,
         color: profile.color
