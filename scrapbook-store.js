@@ -1908,13 +1908,278 @@ async function removedSince(space, jk, decidedAt) {
   return rows.some(r => r.removed_at != null && Number(r.removed_at) >= Number(decidedAt || 0));
 }
 
+
+// ------------------------------------------------ pending qualification evidence
+// Pending rows are deliberately separate from sitting_ledger: they have no
+// target_id and are never returned by either Scrapbook listing endpoint.
+const PENDING_WATCH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const KNOWN_SERIES_EPISODE_SEC = 20;
+function pendingEpisodeHandle(entry = {}) {
+  const epProvider = String(entry.episodeMetadataProvider || entry.episode_metadata_provider || '').toLowerCase();
+  const epId = String(entry.episodeMetadataId || entry.episode_metadata_id || '');
+  if (epProvider && /^[1-9]\d*$/.test(epId)) return 'epid:' + epProvider + ':' + epId;
+  const season = positiveIntOrNull(entry.season);
+  const episode = positiveIntOrNull(entry.episode);
+  if (season != null && episode != null) return 's' + season + 'e' + episode;
+  const absolute = positiveIntOrNull(entry.absoluteEpisodeNumber || entry.absolute_episode_number);
+  if (absolute != null) return 'abs' + absolute;
+  return null;
+}
+function pendingParentOf(entry = {}) {
+  const type = String(entry.contentType || entry.content_type || entry.kind || '').toLowerCase();
+  if (!['series','anime'].includes(type) || !hasVerifiedTmdbIdentity(entry)) return null;
+  const handle = pendingEpisodeHandle(entry);
+  if (!handle) return null;
+  return {
+    provider: 'tmdb', id: String(entry.metadataId || entry.metadata_id),
+    title: artworkTitleKey(entry.canonicalTitle || entry.canonical_title || entry.title),
+    handle,
+    episodeMetadataProvider:String(entry.episodeMetadataProvider || entry.episode_metadata_provider || '').toLowerCase(),
+    episodeMetadataId:String(entry.episodeMetadataId || entry.episode_metadata_id || ''),
+    season:positiveIntOrNull(entry.season), episode:positiveIntOrNull(entry.episode),
+    episodeNumberingSystem:String(entry.episodeNumberingSystem || entry.episode_numbering_system || '').toLowerCase(),
+    absoluteEpisodeNumber:positiveIntOrNull(entry.absoluteEpisodeNumber || entry.absolute_episode_number)
+  };
+}
+function pendingIdentityOf(entry = {}, sourceKey = '') {
+  const type = String(entry.contentType || entry.content_type || entry.kind || '').toLowerCase();
+  const parent = pendingParentOf(entry);
+  if (parent) return 'series:tmdb:' + parent.id + ':' + parent.handle;
+  const raw = String(sourceKey || entry.sourceKey || entry.source_key || '');
+  return raw ? 'source:' + crypto.createHash('sha256').update(raw).digest('hex') : null;
+}
+function pendingThresholdSec(entry = {}) {
+  const type = String(entry.contentType || entry.content_type || entry.kind || '').toLowerCase();
+  const duration = Number(entry.mediaDurationSec || entry.media_duration_sec || entry.duration || 0);
+  if (!(duration > 0)) return type === 'movie' ? 480 : 240;
+  if (type === 'movie') return Math.round(Math.max(360, Math.min(600, duration * .10)));
+  if (duration < 300) return Math.round(Math.max(45, duration * .60));
+  return Math.round(Math.max(180, Math.min(360, duration * .10)));
+}
+function pendingPersonalSeconds(rows = []) {
+  return Math.floor(clustersOf(rows).reduce((sum, cluster) => {
+    const wall = Math.max(0, (cluster.end - cluster.start) / 1000);
+    const watched = cluster.rows.reduce((n, r) => n + Number(r.watch_sec_cum || 0), 0);
+    return sum + Math.min(wall, watched);
+  }, 0));
+}
+function pendingSharedSeconds(rows = []) {
+  return Math.floor(clustersOf(rows).reduce((sum, cluster) => {
+    const wall = Math.max(0, (cluster.end - cluster.start) / 1000);
+    const byUser = new Map();
+    for (const r of cluster.rows) byUser.set(String(r.user_id), (byUser.get(String(r.user_id)) || 0) + Number(r.together_sec_cum || 0));
+    return sum + Math.min(wall, Math.max(0, ...byUser.values()));
+  }, 0));
+}
+function pendingSeriesIdentityOf(entry = {}) {
+  const type = String(entry.contentType || entry.content_type || entry.kind || '').toLowerCase();
+  if (!['series','anime'].includes(type) || !hasVerifiedTmdbIdentity(entry)) return null;
+  return { provider:'tmdb', id:String(entry.metadataId || entry.metadata_id), title:artworkTitleKey(entry.canonicalTitle || entry.canonical_title || entry.title) };
+}
+function comparePendingEpisodeIdentity(a = {}, b = {}) {
+  const aProvider=String(a.episodeMetadataProvider || a.episode_metadata_provider || '').toLowerCase();
+  const bProvider=String(b.episodeMetadataProvider || b.episode_metadata_provider || '').toLowerCase();
+  const aId=String(a.episodeMetadataId || a.episode_metadata_id || '');
+  const bId=String(b.episodeMetadataId || b.episode_metadata_id || '');
+  if(aProvider&&bProvider&&/^[1-9]\d*$/.test(aId)&&/^[1-9]\d*$/.test(bId))return aProvider===bProvider&&aId===bId?'same':'different';
+  const as=positiveIntOrNull(a.season), ae=positiveIntOrNull(a.episode);
+  const bs=positiveIntOrNull(b.season), be=positiveIntOrNull(b.episode);
+  if(as!=null&&ae!=null&&bs!=null&&be!=null)return as===bs&&ae===be?'same':'different';
+  const an=String(a.episodeNumberingSystem || a.episode_numbering_system || '').toLowerCase();
+  const bn=String(b.episodeNumberingSystem || b.episode_numbering_system || '').toLowerCase();
+  const aa=positiveIntOrNull(a.absoluteEpisodeNumber || a.absolute_episode_number);
+  const ba=positiveIntOrNull(b.absoluteEpisodeNumber || b.absolute_episode_number);
+  if(an==='absolute'&&bn==='absolute'&&aa!=null&&ba!=null)return aa===ba?'same':'different';
+  return null;
+}
+function samePendingParentEpisode(a, parent) {
+  const p = pendingSeriesIdentityOf(a);
+  const priorHandle = pendingEpisodeHandle(a);
+  // The provider ID is the canonical parent identity. Titles can vary by
+  // localization or metadata refresh and must not defeat a verified match.
+  if(!p||!parent||p.provider!==parent.provider||p.id!==parent.id)return false;
+  if(!priorHandle)return true; // An explicitly stored series/parent-level row.
+  return comparePendingEpisodeIdentity(a,parent)==='different';
+}
+async function qualificationGeneration(space, journeyKey) {
+  // Read the current generation without creating a journey_state row merely
+  // because a user watched an unqualified episode.
+  const states = await journeyStateRows(space, journeyKey);
+  const latest = latestState(states, journeyKey);
+  if (!latest) return 1;
+  return latest.removed_at == null ? Number(latest.generation) : Number(latest.generation) + 1;
+}
+async function hasQualifiedSeriesParent(destination, userId, chapterId, entry) {
+  const parent = pendingParentOf(entry);
+  if (!parent) return false;
+  const journeyKey = journeyKeyOf(entry);
+  if (destination === 'SHARED') {
+    if (!chapterId) return false;
+    const generation = await qualificationGeneration(chapterSpace(String(chapterId)), journeyKey);
+    const rows = (await q(sbx().from('shared_memories').select('entry,journey_version')
+      .eq('chapter_id', String(chapterId)).eq('journey_key', journeyKey).eq('journey_version', generation))) || [];
+    return rows.some(r => samePendingParentEpisode(r.entry || {}, parent));
+  }
+  const generation = await qualificationGeneration(personalSpace(String(userId)), journeyKey);
+  const rows = (await q(sbx().from('scrapbook_entries').select('*').eq('user_id', String(userId))
+    .eq('scope', personalScope(generation)).in('content_type', ['series','anime'])
+    .eq('metadata_provider','tmdb').eq('metadata_id', parent.id))) || [];
+  return rows.some(r => samePendingParentEpisode(rowToEntry(r), parent));
+}
+async function syncPendingSittingDestination(decision, sittingId) {
+  if (!decision) return;
+  const patch = { destination:decision.destination, chapter_id:decision.chapter_id || null, co_sitting_id:decision.co_sitting_id || null };
+  await q(sbx().from('scrapbook_pending_watch').update(patch).eq('sitting_id', sittingId));
+  if (decision.destination === 'SHARED' && decision.co_sitting_id) {
+    const paired = (await q(sbx().from('sitting_decisions').select('sitting_id').eq('co_sitting_id', decision.co_sitting_id).eq('destination','SHARED'))) || [];
+    for (const p of paired) await q(sbx().from('scrapbook_pending_watch').update(patch).eq('sitting_id', p.sitting_id));
+  }
+}
+async function promotePendingRows(rows, destination, chapterId) {
+  let promoted = 0, lastTarget = null;
+  for (const row of rows) {
+    if (row.promoted_at || row.terminal_reason) continue;
+    let decision = await getDecision(row.sitting_id);
+    if (decision && (decision.destination !== destination || (destination === 'SHARED' && decision.chapter_id !== chapterId))) continue;
+    if (!decision && destination === 'PERSONAL') {
+      // An old pending sitting must not be paired with a fresh co-watcher
+      // from today. Its original live co-watch would already have a SHARED
+      // decision; otherwise preserve its own PERSONAL destination.
+      try {
+        decision = await writeDecision({ sitting_id:row.sitting_id, user_id:String(row.user_id), source_key:row.source_key, destination:'PERSONAL', reason:'pending_threshold_promotion' });
+      } catch { decision = await getDecision(row.sitting_id); }
+    }
+    if (!decision || decision.destination !== destination || (destination === 'SHARED' && decision.chapter_id !== chapterId)) continue;
+    const saved = await saveSitting(row.user_id, {
+      sittingId: row.sitting_id, seq: Math.max(1, Number(row.seq) || 1), entry: row.entry,
+      watchSecCum: Number(row.watch_sec_cum) || 0, togetherSecCum: Number(row.together_sec_cum) || 0,
+      intervalStart: Number(row.interval_start) || null, intervalEnd: Number(row.interval_end) || null,
+      roomId: row.room_id || null
+    }, { qualifiedEvidence:true });
+    if (wasSittingSavePersisted(saved)) {
+      lastTarget = saved.target || lastTarget;
+      await q(sbx().from('scrapbook_pending_watch').update({ promoted_target_id: saved.target?.id || null, promoted_destination: destination, promoted_at: now(), terminal_reason: null }).eq('sitting_id', row.sitting_id));
+      promoted++;
+    } else if (saved?.ignored === 'removed') {
+      await q(sbx().from('scrapbook_pending_watch').update({ terminal_reason: 'removed' }).eq('sitting_id', row.sitting_id));
+    }
+  }
+  return { promoted, target: lastTarget };
+}
+async function recordSittingEvidence(userId, body = {}) {
+  const sittingId = String(body.sittingId || '');
+  const seq = Math.floor(Number(body.seq));
+  const entry = body.entry && typeof body.entry === 'object' && !Array.isArray(body.entry) ? body.entry : null;
+  const sourceKey = String(entry?.sourceKey || '').slice(0,180);
+  const watch = Math.floor(Number(body.watchSecCum) || 0);
+  const together = Math.floor(Number(body.togetherSecCum) || 0);
+  const type = String(entry?.contentType || entry?.kind || '').toLowerCase();
+  if (!validSittingId(sittingId) || !(seq >= 1) || !entry || !sourceKey || !['movie','series','anime'].includes(type) || watch < 0 || together < 0 || together > watch) return { status:400, error:'Invalid pending playback evidence.' };
+  const identityKey = pendingIdentityOf(entry, sourceKey);
+  if (!identityKey) return { status:400, error:'Media identity is not available.' };
+  let decision = await getDecision(sittingId);
+  if (decision && String(decision.user_id) !== String(userId)) return { status:403, error:'Not your sitting.' };
+  if (decision && decision.source_key !== sourceKey) return { status:409, error:'This sitting belongs to a different episode.' };
+  const t = now(), sb = sbx();
+  const intent = await q(sb.from('sitting_intents').select('*').eq('sitting_id', sittingId).maybeSingle());
+  if (intent && String(intent.user_id) !== String(userId)) return { status:403, error:'Not your sitting.' };
+  if (!intent || String(intent.source_key || '') !== sourceKey) return { status:409, error:'Playback intent has not been verified for this sitting.' };
+  const start = Number(intent?.first_seen_at) || Math.max(0, t - watch * 1000);
+  const incoming = {
+    sitting_id:sittingId, user_id:String(userId), source_key:sourceKey, identity_key:identityKey,
+    content_type:type, parent_provider:pendingParentOf(entry)?.provider || '',
+    parent_id:pendingParentOf(entry)?.id || '', parent_title:pendingParentOf(entry)?.title || '',
+    room_id:body.roomId ? String(body.roomId).slice(0,80) : intent?.room_id || null,
+    chapter_id:decision?.chapter_id || null, destination:decision?.destination || null,
+    co_sitting_id:decision?.co_sitting_id || null, seq, watch_sec_cum:watch, together_sec_cum:together,
+    interval_start:start, interval_end:t, entry, last_seen_at:t
+  };
+  return withLock('pending:' + identityKey, async () => withLock('pending-sitting:' + sittingId, async () => {
+    const previous = await q(sb.from('scrapbook_pending_watch').select('*').eq('sitting_id',sittingId).maybeSingle());
+    if (previous && String(previous.user_id)!==String(userId)) return {status:403,error:'Not your pending sitting.'};
+    if (previous && (previous.identity_key!==identityKey || previous.source_key!==sourceKey)) return {status:409,error:'Pending sitting identity changed.'};
+    const alreadyPromoted = !!previous?.promoted_at;
+    if (previous && seq <= Number(previous.seq||0)) return {ok:true,pending:!alreadyPromoted,promoted:alreadyPromoted,duplicate:true,targetId:previous.promoted_target_id};
+    const row = {
+      ...incoming,
+      first_seen_at:Number(previous?.first_seen_at)||Number(intent?.first_seen_at)||start,
+      interval_start:Math.min(Number(previous?.interval_start)||start,start),
+      watch_sec_cum:Math.max(Number(previous?.watch_sec_cum)||0,watch),
+      together_sec_cum:Math.max(Number(previous?.together_sec_cum)||0,together)
+    };
+    const { error:writeError } = previous
+      ? await sb.from('scrapbook_pending_watch').update(row).eq('sitting_id',sittingId)
+      : await sb.from('scrapbook_pending_watch').insert(row);
+    if (writeError) throw writeError;
+    if (alreadyPromoted) {
+      const saved = await saveSitting(userId,{ sittingId, seq, entry, watchSecCum:row.watch_sec_cum, togetherSecCum:row.together_sec_cum, intervalStart:row.interval_start, intervalEnd:row.interval_end, roomId:row.room_id }, { qualifiedEvidence:true });
+      return {ok:true,promoted:true,duplicate:false,target:saved.target||null,targetId:previous.promoted_target_id,decision:decisionView(await getDecision(sittingId))};
+    }
+
+    // Only the already-committed fast path may decide before the ordinary V2
+    // together-time decision point. recordIntent is refreshed by v2CheckIn;
+    // decideSitting still pairs only with a fresh, playing same-room intent.
+    if (!decision && watch >= KNOWN_SERIES_EPISODE_SEC && pendingParentOf(entry)) {
+      const candidateParent = await hasQualifiedSeriesParent('PERSONAL',userId,null,entry);
+      const ctx = await activeChapterForUser(userId);
+      const sharedParent = ctx ? await hasQualifiedSeriesParent('SHARED',userId,ctx.chapter.id,entry) : false;
+      if (candidateParent || sharedParent) {
+        const d = await decideSitting(userId,{sittingId,sourceKey,roomId:row.room_id||null});
+        if (d.error) return d;
+        decision = await getDecision(sittingId);
+        await syncPendingSittingDestination(decision, sittingId);
+      }
+    }
+    // The standard path also makes the immutable destination at its natural
+    // threshold, after which evidence is promoted server-side.
+    const pendingRows = (await q(sb.from('scrapbook_pending_watch').select('*').eq('identity_key',identityKey).gte('last_seen_at',t-PENDING_WATCH_TTL_MS))) || [];
+    const ownRows = pendingRows.filter(r=>String(r.user_id)===String(userId)&&r.destination!=='SHARED');
+    const ownSeconds = pendingPersonalSeconds(ownRows);
+    const threshold = pendingThresholdSec(entry);
+    if (!decision && ownSeconds >= threshold) {
+      const d = await decideSitting(userId,{sittingId,sourceKey,roomId:row.room_id||null});
+      if (d.error) return d;
+      decision = await getDecision(sittingId);
+      await syncPendingSittingDestination(decision, sittingId);
+    }
+    if (!decision) return {ok:true,pending:true,qualified:false,accumulatedSec:ownSeconds,thresholdSec:threshold};
+
+    // Re-read after the immutable destination decision: a SHARED decision
+    // may have paired the partner's earlier pending sitting in this chapter.
+    const decidedRows = (await q(sb.from('scrapbook_pending_watch').select('*').eq('identity_key',identityKey).gte('last_seen_at',t-PENDING_WATCH_TTL_MS))) || [];
+    const scopeRows = decidedRows.filter(r => !r.promoted_at && !r.terminal_reason &&
+      (decision.destination==='PERSONAL'
+        ? String(r.user_id)===String(userId) && r.destination!=='SHARED'
+        : r.destination==='SHARED' && r.chapter_id===decision.chapter_id));
+    const accumulated = decision.destination==='SHARED' ? pendingSharedSeconds(scopeRows) : pendingPersonalSeconds(scopeRows);
+    const parentQualified = await hasQualifiedSeriesParent(decision.destination,userId,decision.chapter_id,entry);
+    const fastQualified = !!parentQualified && (decision.destination==='SHARED' ? accumulated : ownSeconds) >= KNOWN_SERIES_EPISODE_SEC;
+    const qualified = fastQualified || accumulated >= threshold;
+    if (!qualified) return {ok:true,pending:true,qualified:false,decision:decisionView(decision),accumulatedSec:accumulated,thresholdSec:threshold,fastPathEligible:!!parentQualified};
+
+    // Do not resurrect a journey after its removal/tombstone. Apply the same
+    // guard to every accumulated sitting before replaying it into V2.
+    const space = decision.destination==='SHARED' ? chapterSpace(decision.chapter_id) : personalSpace(String(userId));
+    const safeRows=[];
+    for (const r of scopeRows) {
+      const jk=journeyKeyOf(r.entry||{});
+      if (await removedSince(space,jk,Number(r.first_seen_at)||Number(r.last_seen_at)||t)) {
+        await q(sb.from('scrapbook_pending_watch').update({terminal_reason:'removed'}).eq('sitting_id',r.sitting_id));
+      } else safeRows.push(r);
+    }
+    const promoted = await promotePendingRows(safeRows,decision.destination,decision.chapter_id);
+    const current = await q(sb.from('scrapbook_pending_watch').select('*').eq('sitting_id',sittingId).maybeSingle());
+    return {ok:true,pending:!current?.promoted_at,promoted:promoted.promoted>0,target:promoted.target,decision:decisionView(decision),accumulatedSec:accumulated,thresholdSec:fastQualified?KNOWN_SERIES_EPISODE_SEC:threshold,fastPath:fastQualified};
+  }));
+}
+
 // Idempotent save. (sittingId, seq) with running totals: a seq at or below
 // the last applied one is a no-op, totals only ever move forward, and every
 // stored figure is recomputed from the ledger. The destination is read from
 // the stored decision - never from the request - so a retried shared save
 // can only ever land in the shared memory. The seq moves by compare-and-set,
 // so two instances receiving the same or reordered saves apply each once.
-async function saveSitting(userId, body = {}) {
+async function saveSitting(userId, body = {}, authority = {}) {
   const sittingId = String(body.sittingId || "");
   const seq = Math.floor(Number(body.seq));
   const entry = body.entry && typeof body.entry === "object" && !Array.isArray(body.entry) ? body.entry : null;
@@ -1934,6 +2199,25 @@ async function saveSitting(userId, body = {}) {
     const view = decisionView(d);
     const ledger = await q(sbx().from("sitting_ledger").select("*").eq("sitting_id", sittingId).maybeSingle());
     if (ledger && seq <= Number(ledger.last_seq)) return { ok: true, duplicate: true, decision: view };
+    if (!authority.qualifiedEvidence && body.manualKeep !== true && !ledger) {
+      const evidence = await q(sbx().from('scrapbook_pending_watch').select('*').eq('sitting_id', sittingId).maybeSingle());
+      if (!evidence?.promoted_at || !evidence?.promoted_target_id) {
+        // Compatibility for older installed extensions: they have no pending
+        // evidence endpoint, so accept only a complete threshold-qualified
+        // first save after the server has observed at least that much elapsed
+        // time. New clients with a pending row must use its promotion path.
+        if (evidence) return { status:403, error:'UNQUALIFIED_SITTING: pending evidence has not reached its server threshold.' };
+        const intent = await q(sbx().from('sitting_intents').select('*').eq('sitting_id', sittingId).maybeSingle());
+        const elapsed = Math.max(0, (t - Number(intent?.first_seen_at || t)) / 1000);
+        const measured = d.destination === 'SHARED' ? toInt(body.togetherSecCum) : toInt(body.watchSecCum);
+        const threshold = pendingThresholdSec(entry);
+        const parentQualified = await hasQualifiedSeriesParent(d.destination, String(userId), d.chapter_id, entry);
+        const fastPath = parentQualified && measured >= KNOWN_SERIES_EPISODE_SEC && elapsed >= KNOWN_SERIES_EPISODE_SEC;
+        if (!fastPath && (measured < threshold || elapsed + 3 < threshold)) {
+          return { status:403, error:'UNQUALIFIED_SITTING: automatic saves must pass server-side playback qualification first.' };
+        }
+      }
+    }
     if (d.destination === "SHARED") {
       const ch = await getChapterRow(d.chapter_id);
       if (!ch) return { ok: true, ignored: "chapter_missing", decision: view };
@@ -1975,7 +2259,7 @@ async function saveSitting(userId, body = {}) {
     let res;
     try {
       res = await fencedRpc("sp_scrapbook_save_ledger", {
-        p_row: { sitting_id: sittingId, user_id: String(userId), target_id: targetId, watch_cum: toInt(body.watchSecCum), together_cum: toInt(body.togetherSecCum), journey_key: jk, generation: gen, max_age_ms: V2.LEDGER_COMPACT_MS },
+        p_row: { sitting_id: sittingId, user_id: String(userId), target_id: targetId, watch_cum: toInt(body.watchSecCum), together_cum: toInt(body.togetherSecCum), journey_key: jk, generation: gen, max_age_ms: V2.LEDGER_COMPACT_MS, ...(Number.isFinite(Number(body.intervalStart)) && Number(body.intervalStart) > 0 ? { interval_start: Math.floor(Number(body.intervalStart)) } : {}), ...(Number.isFinite(Number(body.intervalEnd)) && Number(body.intervalEnd) > 0 ? { interval_end: Math.floor(Number(body.intervalEnd)) } : {}) },
         p_seq: seq, p_now: t, p_grace_ms: V2.CLOSED_CHAPTER_GRACE_MS
       });
     } catch (e) {
@@ -2285,7 +2569,7 @@ async function acquireLease(name, holder, t) {
 async function runMaintenance(t = now()) {
   const holder = id("mnt");
   if (!(await acquireLease("scrapbook", holder, t))) return { skipped: true };
-  const report = { expiredRequests: 0, purgedJourneys: 0, purgedRows: 0, compactedLedger: 0 };
+  const report = { expiredRequests: 0, purgedJourneys: 0, purgedRows: 0, compactedLedger: 0, expiredPendingWatch: 0 };
   const sb = sbx();
   const states = (await q(sb.from("journey_state").select("*"))) || [];
   for (const st of states) {
@@ -2318,6 +2602,9 @@ async function runMaintenance(t = now()) {
       if (did) report.purgedJourneys++;
     }
   }
+  const pendingCutoff = t - PENDING_WATCH_TTL_MS;
+  const expiredPending = (await q(sb.from('scrapbook_pending_watch').delete().lt('last_seen_at', pendingCutoff).is('promoted_at', null).select('sitting_id'))) || [];
+  report.expiredPendingWatch = expiredPending.length;
   const old = ((await q(sb.from("sitting_ledger").select("*").lt("updated_at", t - V2.LEDGER_COMPACT_MS))) || []);
   // Conditional delete: a row that was written again meanwhile is kept.
   for (const r of old) { await q(sb.from("sitting_ledger").delete().eq("sitting_id", r.sitting_id).lt("updated_at", t - V2.LEDGER_COMPACT_MS)); report.compactedLedger++; }
@@ -2589,8 +2876,8 @@ async function recoverArtwork(userId, {recordId,scope}={}) {
 module.exports = {
   recoverArtwork,incompleteArtwork,
   V2, journeyKeyOf, chaptersForUser, activeChapterForUser, listPersonalV2, listSharedV2,
-  recordIntent, decideSitting, saveSitting, wasSittingSavePersisted, journeyAction, runMaintenance, runBackfill, buildMoments, markMomentsSeen,
-  __testHooks: testHooks,
+  recordIntent, decideSitting, recordSittingEvidence, saveSitting, wasSittingSavePersisted, journeyAction, runMaintenance, runBackfill, buildMoments, markMomentsSeen,
+  __testHooks: { ...testHooks, pendingIdentityOf, pendingParentOf, pendingThresholdSec, pendingPersonalSeconds, pendingSharedSeconds, samePendingParentEpisode, comparePendingEpisodeIdentity, KNOWN_SERIES_EPISODE_SEC },
   id,
   now,
   getUser,

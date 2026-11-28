@@ -308,11 +308,11 @@ const RPC = {
     if (!l) {
       if (p_row.max_age_ms != null && Number(d.decided_at) < vNow - Number(p_row.max_age_ms)) return { status: 'expired' };
       const w = inW, tg = Math.min(inT, w);
-      l = { sitting_id: d.sitting_id, user_id: d.user_id, destination: d.destination, target_id: p_row.target_id, co_sitting_id: d.co_sitting_id || null, last_seq: p_seq, watch_sec_cum: w, together_sec_cum: tg, interval_start: p_now - w * 1000, interval_end: p_now, applied_watch_sec: 0, applied_together_sec: 0, applied_sessions: 0, updated_at: p_now };
+      l = { sitting_id: d.sitting_id, user_id: d.user_id, destination: d.destination, target_id: p_row.target_id, co_sitting_id: d.co_sitting_id || null, last_seq: p_seq, watch_sec_cum: w, together_sec_cum: tg, interval_start: Number(p_row.interval_start) || (p_now - w * 1000), interval_end: Number(p_row.interval_end) || p_now, applied_watch_sec: 0, applied_together_sec: 0, applied_sessions: 0, updated_at: p_now };
       led.push(l); status = 'inserted';
     } else {
       const w = Math.max(Number(l.watch_sec_cum), inW), tg = Math.max(Number(l.together_sec_cum), Math.min(inT, w));
-      Object.assign(l, { last_seq: p_seq, watch_sec_cum: w, together_sec_cum: tg, interval_start: Math.min(Number(l.interval_start), p_now - w * 1000), interval_end: Math.max(Number(l.interval_end), p_now), updated_at: p_now });
+      Object.assign(l, { last_seq: p_seq, watch_sec_cum: w, together_sec_cum: tg, interval_start: Math.min(Number(l.interval_start), Number(p_row.interval_start) || (p_now - w * 1000)), interval_end: Math.max(Number(l.interval_end), Number(p_row.interval_end) || p_now), updated_at: p_now });
       status = 'advanced';
     }
     d.last_active_at = Math.max(Number(d.last_active_at || 0), p_now);

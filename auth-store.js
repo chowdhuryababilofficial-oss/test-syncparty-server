@@ -255,19 +255,14 @@ async function resolveSession(bearer) {
   const value = String(bearer || "").replace(/^Bearer\s+/i, "").trim();
   if (!value) return null;
   const sb = getSupabaseAdmin();
-  // Resolve the session and its account in one PostgREST request. The
-  // sessions.user_id -> users.id foreign key is defined in supabase-schema.sql
-  // and verified on the deployed project as sessions_user_id_fkey.
-  // Session expiry and revocation are still checked against Postgres on every
-  // request; this is not an auth/session cache.
   const { data, error } = await sb.from("sessions")
-    .select("user_id,expires_at,user:users!sessions_user_id_fkey(id,email,name,avatar,color,party_name,party_avatar,party_color,provider,google_sub,created_at)")
+    .select("user_id, expires_at")
     .eq("token_hash", tokenHash(value))
     .gt("expires_at", now())
     .maybeSingle();
   if (error) throw error;
-  if (!data?.user) return null;
-  return rowToUser(data.user);
+  if (!data) return null;
+  return getUserById(data.user_id);
 }
 
 async function revokeSession(bearer) {
