@@ -545,6 +545,77 @@ async function listInvites(userId) {
   return { pendingIncoming: incomingRows, pendingOutgoing: outgoingRows };
 }
 
+// Relationship page snapshot: one relation query, one pending-invite query,
+// and one bulk profile query. This replaces the former N+1 pattern where the
+// route queried the same relation sets multiple times and relationView/listInvites
+// re-read the same users once per row.
+async function relationshipSnapshot(userId, partnerId = null) {
+  const uid = String(userId || "");
+  const pid = String(partnerId || "");
+  const validFilterId = value => /^[A-Za-z0-9_-]{1,128}$/.test(String(value || ""));
+  if (!validFilterId(uid)) throw new Error("Invalid authenticated user id.");
+  const partner = pid && pid !== uid && validFilterId(pid) ? pid : null;
+  const sb = getSupabaseAdmin();
+  const relationFilter = partner
+    ? `user1_id.eq.${uid},user2_id.eq.${uid},user1_id.eq.${partner},user2_id.eq.${partner}`
+    : `user1_id.eq.${uid},user2_id.eq.${uid}`;
+  const [relationResult, inviteResult] = await Promise.all([
+    sb.from("relations").select(RELATION_COLUMNS).or(relationFilter).order("created_at", { ascending: false }),
+    sb.from("invites").select("*").or(`from_user_id.eq.${uid},to_user_id.eq.${uid}`).eq("status", "pending").order("created_at", { ascending: false })
+  ]);
+  if (relationResult.error) throw relationResult.error;
+  if (inviteResult.error) throw inviteResult.error;
+
+  const relationRows = relationResult.data || [];
+  const inviteRows = inviteResult.data || [];
+  const includes = (row, id) => !!id && (String(row.user1_id) === id || String(row.user2_id) === id);
+  const myRows = relationRows.filter(row => includes(row, uid));
+  const partnerRows = partner ? relationRows.filter(row => includes(row, partner)) : [];
+  const pair = partner ? relationRows.find(row => includes(row, uid) && includes(row, partner)) || null : null;
+
+  const profileIds = new Set([uid]);
+  if (partner) profileIds.add(partner);
+  for (const row of relationRows) { profileIds.add(String(row.user1_id)); profileIds.add(String(row.user2_id)); }
+  for (const row of inviteRows) {
+    if (String(row.to_user_id) === uid) profileIds.add(String(row.from_user_id));
+    if (String(row.from_user_id) === uid) profileIds.add(String(row.to_user_id));
+  }
+  const profileResult = await sb.from("users")
+    .select("id,name,email,avatar,color,party_name,party_avatar,party_color,provider")
+    .in("id", [...profileIds]);
+  if (profileResult.error) throw profileResult.error;
+  const profileById = new Map((profileResult.data || []).map(row => [String(row.id), {
+    id:row.id, name:row.name, email:row.email, avatar:row.avatar, color:row.color,
+    partyName:row.party_name || null, partyAvatar:row.party_avatar || null,
+    partyColor:row.party_color || null, provider:row.provider
+  }]));
+
+  const view = row => row ? ({
+    id:row.id,
+    users:[publicUser(profileById.get(String(row.user1_id))), publicUser(profileById.get(String(row.user2_id)))],
+    createdAt:Number(row.created_at || 0),
+    acceptedAt:row.accepted_at == null ? null : Number(row.accepted_at),
+    archivedAt:row.archived_at == null ? null : Number(row.archived_at),
+    endedAt:row.ended_at == null ? null : Number(row.ended_at)
+  }) : null;
+  const pendingIncoming = inviteRows.filter(row => String(row.to_user_id) === uid).map(row => ({
+    ...rowToInvite(row), fromUser:publicUser(profileById.get(String(row.from_user_id)))
+  }));
+  const pendingOutgoing = inviteRows.filter(row => String(row.from_user_id) === uid).map(row => ({
+    ...rowToInvite(row), toUser:publicUser(profileById.get(String(row.to_user_id)))
+  }));
+  const activeMine = myRows.find(isActiveRelationRow) || null;
+  const activePartner = partnerRows.find(isActiveRelationRow) || null;
+  return {
+    relation:view(pair),
+    activeRelation:view(activeMine),
+    partnerActiveRelation:view(activePartner),
+    relations:myRows.map(view),
+    pendingIncoming,
+    pendingOutgoing
+  };
+}
+
 async function respondInvite(inviteId, userId, accept) {
   const sb = getSupabaseAdmin();
   const { data: inv, error: findError } = await sb.from("invites")
@@ -2881,6 +2952,7 @@ module.exports = {
   id,
   now,
   getUser,
+  relationshipSnapshot,
   getRelation,
   getRelationById,
   relationView,

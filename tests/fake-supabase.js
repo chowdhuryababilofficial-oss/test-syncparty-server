@@ -37,6 +37,7 @@ const UNIQUE = {
 // one Postgres. rpcEnabled=false simulates a database without the 9.7
 // functions (the store must then fall back to its locked path).
 const knobs = { latency: null, rpcEnabled: true };
+const queryLog = [];
 function delay() {
   const ms = knobs.latency ? Math.max(0, Number(knobs.latency()) || 0) : 0;
   return ms ? new Promise(r => setTimeout(r, ms)) : Promise.resolve();
@@ -119,6 +120,7 @@ class Query {
   }
 
   run() {
+    queryLog.push({ table:this.table, op:this.op, filterCount:this.filters.length });
     if (!tables[this.table]) tables[this.table] = [];
     if (this.op === 'insert') {
       const incoming = Array.isArray(this.payload) ? this.payload : [this.payload];
@@ -395,6 +397,7 @@ const client = {
 
 function reset() {
   for (const key of Object.keys(tables)) tables[key] = [];
+  queryLog.length = 0;
 }
 
 module.exports = {
@@ -402,5 +405,6 @@ module.exports = {
   getSupabaseAdmin: () => client,
   isSupabaseConfigured: () => true,
   tables,
+  queryLog,
   reset
 };

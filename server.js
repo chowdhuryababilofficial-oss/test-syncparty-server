@@ -271,26 +271,8 @@ const httpServer = http.createServer(async (req, res) => {
 
     if (path === "/api/scrapbook/relationship" && req.method === "GET") {
       const user=await requireUser(req,res); if(!user)return; const partnerId=u.searchParams.get('partnerId');
-      const relation=partnerId?await scrapbook.getRelation(user.id,partnerId):null;
-      // The caller's OWN active story is reported whether or not a partnerId
-      // was supplied. Without this the sidebar could not tell an ended story
-      // from a live one when no partner was in the room, so the badge and the
-      // "one active story" promo guard both went stale after ending a story.
-      const activeRow=await scrapbook.getActiveRelationRow(user.id);
-      const invites=await scrapbook.listInvites(user.id);
-      // The PARTNER's active story is reported too. Without it the client
-      // could only see its own state, so it happily offered "Start Our Story"
-      // to someone who already had one - and the invite was then rejected
-      // with a 409 the user never asked for. Same rule, evaluated early.
-      const partnerActiveRow=partnerId?await scrapbook.getActiveRelationRow(partnerId):null;
-      json(res,200,{
-        ok:true,
-        relation:await scrapbook.relationView(relation),
-        activeRelation:await scrapbook.relationView(activeRow),
-        partnerActiveRelation:await scrapbook.relationView(partnerActiveRow),
-        relations:await scrapbook.listUserRelations(user.id),
-        ...invites
-      }); return;
+      const snapshot=await scrapbook.relationshipSnapshot(user.id,partnerId);
+      json(res,200,{ok:true,...snapshot}); return;
     }
 
     if (path === "/api/scrapbook/relationship/invite" && req.method === "POST") {
