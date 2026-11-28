@@ -1084,15 +1084,24 @@ async function createHighlight(userId, input) {
 
   // A Highlight captured for an active Our Story is stored ONCE in shared
   // scope. It must not first create a personal row and then copy itself.
+  // The client relationId is a useful capture-time snapshot, not the source
+  // of truth for whether this account currently has an Our Story. Resolve the
+  // active relationship on the server for every new Highlight. If the client
+  // supplied an ID, require an exact match (a stale ID must never move a
+  // capture into a different/new relationship); if it supplied no ID because
+  // its lookup raced or failed, the server's single active relationship is
+  // authoritative. This prevents an intended Our Story capture from silently
+  // becoming PERSONAL and invisible to the partner after a refresh.
   let activeRelation = null;
-  if (requestedRelationId) {
-    const candidate = await getActiveRelationRow(ownerId);
-    if (candidate && String(candidate.id) === requestedRelationId && isActiveRelationRow(candidate)) {
-      activeRelation = candidate;
-    }
+  const relationLookupWasUncertain = input?.storyLookupStatus === "unavailable" || input?.storyLookupStatus === "unknown";
+  const candidateRelation = requestedRelationId || relationLookupWasUncertain
+    ? await getActiveRelationRow(ownerId) : null;
+  if (candidateRelation && isActiveRelationRow(candidateRelation) &&
+      (!requestedRelationId || String(candidateRelation.id) === requestedRelationId)) {
+    activeRelation = candidateRelation;
   }
   const targetScope = activeRelation ? "shared" : "personal";
-  const targetRelationId = activeRelation ? requestedRelationId : null;
+  const targetRelationId = activeRelation ? String(activeRelation.id) : null;
   if (activeRelation) {
     // Our Story is a two-person memory space, even when the watch room has
     // additional guests. A third participant's consent to private Highlights
@@ -1113,11 +1122,11 @@ async function createHighlight(userId, input) {
     // personal row. Reconcile that known legacy pair instead of creating a
     // second shared card during an offline retry or manual upgrade.
     const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
-      .update(`${ownerId}|${record.requestId}|${requestedRelationId}`).digest("hex").slice(0, 48);
+      .update(`${ownerId}|${record.requestId}|${targetRelationId}`).digest("hex").slice(0, 48);
     const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
       .eq("user_id", ownerId).eq("request_id", legacySharedRequestId).maybeSingle());
     if (legacySharedRow && !legacySharedRow.deleted_at &&
-        legacySharedRow.scope === "shared" && String(legacySharedRow.relation_id) === requestedRelationId) {
+        legacySharedRow.scope === "shared" && String(legacySharedRow.relation_id) === targetRelationId) {
       const safeLegacyData = filterHighlightDataForRelation(legacySharedRow.data, activeRelation);
       const { data:safeLegacyRow, error:safeError } = await sb.from("scrapbook_highlights")
         .update({ data:safeLegacyData, updated_at:now() })
@@ -1132,9 +1141,9 @@ async function createHighlight(userId, input) {
     }
   }
   if (row && targetScope === "shared" &&
-      (row.scope !== "shared" || String(row.relation_id || "") !== requestedRelationId)) {
+      (row.scope !== "shared" || String(row.relation_id || "") !== targetRelationId)) {
     const { data, error } = await sb.from("scrapbook_highlights")
-      .update({ scope:"shared", relation_id:requestedRelationId, data:record, updated_at:now() })
+      .update({ scope:"shared", relation_id:targetRelationId, data:record, updated_at:now() })
       .eq("id", String(row.id)).eq("user_id", ownerId).select("*").single();
     if (error) throw error;
     row = data;
