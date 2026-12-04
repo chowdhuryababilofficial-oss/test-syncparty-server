@@ -705,7 +705,7 @@ function handlePlaybackMessage(ws,s,p) {
     const ack=p.commandId ? {commandId:String(p.commandId),clientId:s.clientId,
       event:String(p.event),accepted,reason} : null;
     publishPlayback(s.room,event,all?null:ws,all?s:null,ack);
-    if(p.commandId&&accepted&&reason==="applied"&&["play","pause","seeking","seeked"].includes(event)){
+    if(p.commandId&&accepted&&reason==="applied"&&["play","pause","seeked"].includes(event)){
       const seconds=Math.max(0,Math.floor(playbackPosition(x)));
       const hours=Math.floor(seconds/3600),minutes=Math.floor((seconds%3600)/60),remainder=seconds%60;
       const position=hours>0?`${hours}:${String(minutes).padStart(2,"0")}:${String(remainder).padStart(2,"0")}`:
@@ -753,7 +753,8 @@ function handlePlaybackMessage(ws,s,p) {
   // It may arrive after another viewer changed the revision while this user
   // was dragging the timeline. Server receive order + per-client syncSeq +
   // sampleAgeMs provide the arbitration; delayed/reordered samples still fail.
-  const explicitSeek=event==="seeked"&&typeof p.commandId==="string"&&p.commandId.length>0&&
+  const explicitSeek=(event==="seeking"||event==="seeked")&&
+    typeof p.commandId==="string"&&p.commandId.length>0&&
     Number.isFinite(seq)&&Number.isFinite(Number(p.time))&&Number(p.time)>=0&&
     Number.isFinite(Number(p.sampleAgeMs))&&Number(p.sampleAgeMs)>=0&&Number(p.sampleAgeMs)<=2500;
   if(Number.isFinite(Number(p.baseRevision))&&Number(p.baseRevision)<x.revision&&!continuation&&!explicitPause&&!explicitSeek){
@@ -781,9 +782,15 @@ function handlePlaybackMessage(ws,s,p) {
   }
   if(x.holds.size&&event!=="pause"){reply(false,"not-ready","hold");return true;}
   x.time=playbackPosition(x);x.at=playbackClock();
-  if((event==="seeking"||event==="seeked")&&Number.isFinite(p.time)&&p.time>=0)x.time=p.time;
+  if(event==="seeked"&&Number.isFinite(p.time)&&p.time>=0)x.time=p.time;
   if(event==="play")x.playing=true;
   if(event==="pause")x.playing=false;
+  // A `seeking` packet is a pending-seek barrier, not the final position: freeze
+  // every peer at the existing shared clock until the initiator reports seeked.
+  if(event==="seeking")x.playing=false;
+  // A settled seek atomically adopts its final playback state together with
+  // its target timestamp, without synthetic Pause/Play activity messages.
+  if(event==="seeked"&&typeof p.playing==="boolean")x.playing=p.playing;
   if(event==="ratechange"&&Number.isFinite(p.rate)&&p.rate>=0.25&&p.rate<=4)x.rate=p.rate;
   x.controller=s.clientId;x.controllerAt=playbackClock();
   s.lastIntentBase=Number.isFinite(Number(p.baseRevision))?Number(p.baseRevision):x.revision;

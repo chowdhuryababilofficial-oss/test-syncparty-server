@@ -99,6 +99,17 @@ assert.equal(lastAck('fay')?.accepted, false, 'invalid seek timestamp cannot use
 assert.equal(lastAck('fay')?.reason, 'stale-revision', 'invalid seek timestamp retains stale-revision rejection');
 assert.equal(x.time, timeAfterAccepted, 'invalid seek timestamp cannot move the room timeline');
 
+// A `seeking` notification freezes the existing room clock and pauses all
+// viewers; it must not publish the not-yet-ready local target as room time.
+const timeBeforePendingSeek = context.playbackPosition(x);
+const systemLinesBeforePendingSeek = broadcasted.filter(x => x.message.payload?.kind === 'system').length;
+context.handlePlaybackMessage({ id: 'socket-fay' }, fay, command(fay, 'seeking', 1290,
+  { playing: false, commandId: 'fay-seeking-preview' }));
+assert.equal(x.playing, false, 'pending seek pauses the room while its initiator buffers');
+assert.ok(Math.abs(x.time - timeBeforePendingSeek) < 0.001, 'pending seek freezes the current shared timestamp');
+assert.equal(broadcasted.filter(x => x.message.payload?.kind === 'system').length,
+  systemLinesBeforePendingSeek, 'pending seek does not create premature jump chat activity');
+
 // A settled seek atomically carries its final playback state. This is what
 // allows the extension to collapse player-internal buffer Pause/Play events
 // into one seek command without leaving the relay marked as playing/paused.
