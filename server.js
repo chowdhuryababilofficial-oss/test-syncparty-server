@@ -651,18 +651,66 @@ function playbackPacket(room,event="heartbeat") {
   return { kind:"sync",event,authoritative:true,commandAcks:true,roomEpoch:x.epoch,
     revision:x.revision,sequence:++x.sequence,controllerId:x.controller,
     ...(x.initialized ? {time:playbackPosition(x)} : {}),playing:x.playing,
+    ...(x.pendingSeek ? {seekPending:true,seekId:x.pendingSeek.id,seekPlaying:x.pendingSeek.playing} : {}),
     rate:x.rate,sentAt:Date.now(),serverSentAt:Date.now(),pageKey:"",
     holds:[...x.holds].map(([id,h])=>({id,name:h.name,reasons:[...h.reasons]})) };
 }
-function publishPlayback(room,event="heartbeat",ws=null,observer=null,ack=null) {
+function publishPlayback(room,event="heartbeat",ws=null,observer=null,ack=null,extra=null) {
   const payload=playbackPacket(room,event); if(!payload)return;
   payload.id=observer?.clientId || "__relay__";
   if(observer)payload.observerPlaying=payload.playing;
   if(ack)payload.ack=ack;
+  if(extra&&typeof extra==="object")Object.assign(payload,extra);
   if(ws)send(ws,{type:"message",payload}); else broadcast(room,{type:"message",payload});
 }
 function freezePlayback(x) {
   x.time=playbackPosition(x); x.at=playbackClock(); x.playing=false;
+}
+const ROOM_SEEK_READY_TIMEOUT_MS = 15000;
+function clearPendingSeek(x) {
+  const pending=x?.pendingSeek;
+  if(!pending)return null;
+  if(pending.timer)clearTimeout(pending.timer);
+  x.pendingSeek=null;
+  return pending;
+}
+function finishPendingSeek(room, timedOut=false) {
+  const x=playbackFor(room),pending=x?.pendingSeek;
+  if(!pending)return false;
+  clearPendingSeek(x);
+  x.time=pending.time;x.at=playbackClock();
+  x.playing=(timedOut||x.holds.size)?false:pending.playing;
+  x.revision++;
+  publishPlayback(room,timedOut?"seek-timeout":"seek-release",null,null,null,
+    {seekId:pending.id,seekTimedOut:!!timedOut});
+  if(timedOut)broadcast(room,{type:"message",payload:{kind:"system",
+    text:"A viewer is still loading the seek target — playback remains paused for everyone."}});
+  return true;
+}
+function completePendingSeekIfReady(room) {
+  const x=playbackFor(room),pending=x?.pendingSeek;
+  if(!pending)return false;
+  for(const id of pending.participants)if(!pending.ready.has(id))return false;
+  return finishPendingSeek(room,false);
+}
+function removePendingSeekParticipant(room,clientId) {
+  const pending=playbackFor(room)?.pendingSeek;
+  if(!pending||!clientId)return false;
+  pending.participants.delete(String(clientId));pending.ready.delete(String(clientId));
+  return completePendingSeekIfReady(room);
+}
+function activeSeekParticipants(room,initiatorId,initiatorSupportsSeekReady=false) {
+  const ids=new Set();
+  for(const peerWs of rooms.get(room)||[]){
+    const peer=clients.get(peerWs),id=String(peer?.clientId||"");
+    if(!peer||peer.room!==room||!id||peerWs.readyState!==1||clientSockets.get(id)!==peerWs)continue;
+    // Only clients that explicitly advertise seek-ready support can gate the
+    // release. Older extension builds still receive the target and release,
+    // but cannot deadlock the room by never sending a readiness message.
+    if(Number(peer.seekReadyProtocol)>=1)ids.add(id);
+  }
+  if(initiatorId&&initiatorSupportsSeekReady)ids.add(String(initiatorId));
+  return ids;
 }
 function holdPlayback(room,id,reason,name) {
   const x=playbackFor(room); if(!x)return;
@@ -689,6 +737,13 @@ function releasePlaybackHold(room,id,reason=null) {
 }
 function handlePlaybackMessage(ws,s,p) {
   const x=playbackFor(s.room); if(!x)return false;
+  if(p.kind==="seek-ready"){
+    const pending=x.pendingSeek,seekId=String(p.seekId||""),clientId=String(s.clientId||s.id||"");
+    if(!pending||!seekId||pending.id!==seekId||!pending.participants.has(clientId))return true;
+    pending.ready.add(clientId);
+    completePendingSeekIfReady(s.room);
+    return true;
+  }
   if(p.kind==="buffering"){
     const healthSeq=Number(p.healthSeq);
     if(Number.isFinite(healthSeq)){
@@ -701,10 +756,10 @@ function handlePlaybackMessage(ws,s,p) {
     return true;
   }
   if(p.kind!=="sync")return false;
-  const reply=(accepted,reason,event="resync",all=false)=>{
+  const reply=(accepted,reason,event="resync",all=false,extra=null)=>{
     const ack=p.commandId ? {commandId:String(p.commandId),clientId:s.clientId,
       event:String(p.event),accepted,reason} : null;
-    publishPlayback(s.room,event,all?null:ws,all?s:null,ack);
+    publishPlayback(s.room,event,all?null:ws,all?s:null,ack,extra);
     if(p.commandId&&accepted&&reason==="applied"&&["play","pause","seeked"].includes(event)){
       const seconds=Math.max(0,Math.floor(playbackPosition(x)));
       const hours=Math.floor(seconds/3600),minutes=Math.floor((seconds%3600)/60),remainder=seconds%60;
@@ -732,6 +787,9 @@ function handlePlaybackMessage(ws,s,p) {
   if(p.roomEpoch&&p.roomEpoch!==x.epoch){reply(false,"old-room");return true;}
   const event=String(p.event||"heartbeat");
   if(!["heartbeat","resync","play","pause","seeking","seeked","ratechange"].includes(event))return true;
+  if(x.pendingSeek&&event==="play"){
+    reply(false,"seek-pending","seek-pending");return true;
+  }
   const transition=activeTransition(s.room);
   if(transition&&!transition.released){reply(false,"navigation");return true;}
   if(Number(p.sampleAgeMs)>2500){reply(false,"expired");return true;}
@@ -740,7 +798,8 @@ function handlePlaybackMessage(ws,s,p) {
     Number(p.baseRevision)===s.lastIntentBase && x.controller===s.clientId;
   // Duplicate pause/play state is idempotent: it must not manufacture a new
   // revision that invalidates an immediate legitimate Play from another tab.
-  if((event==="pause"&&!x.playing)||(event==="play"&&x.playing&&!x.holds.size)){
+  if((event==="pause"&&!x.playing&&(!x.pendingSeek||x.pendingSeek.playing===false))||
+     (event==="play"&&x.playing&&!x.holds.size)){
     reply(true,"already-applied",event,true);return true;
   }
   // A fresh explicit, ordered Pause is a safe stop even if a competing rate
@@ -781,21 +840,50 @@ function handlePlaybackMessage(ws,s,p) {
     publishPlayback(s.room,"heartbeat",null,s);return true;
   }
   if(x.holds.size&&event!=="pause"){reply(false,"not-ready","hold");return true;}
+  // Any newer seek gesture supersedes an unfinished room-wide seek barrier.
+  // Its new final target will establish a fresh participant/readiness snapshot.
+  if(event==="seeking"||event==="seeked")clearPendingSeek(x);
   x.time=playbackPosition(x);x.at=playbackClock();
   if(event==="seeked"&&Number.isFinite(p.time)&&p.time>=0)x.time=p.time;
   if(event==="play")x.playing=true;
-  if(event==="pause")x.playing=false;
-  // A `seeking` packet is a pending-seek barrier, not the final position: freeze
-  // every peer at the existing shared clock until the initiator reports seeked.
+  if(event==="pause"){
+    x.playing=false;
+    if(x.pendingSeek)x.pendingSeek.playing=false;
+  }
+  // A `seeking` packet freezes the room at its current shared clock.
   if(event==="seeking")x.playing=false;
-  // A settled seek atomically adopts its final playback state together with
-  // its target timestamp, without synthetic Pause/Play activity messages.
-  if(event==="seeked"&&typeof p.playing==="boolean")x.playing=p.playing;
+  let seekReleaseFields=null;
+  if(event==="seeked"){
+    const desiredPlaying=typeof p.playing==="boolean"?p.playing:false;
+    const seekId=String(p.seekId||p.commandId||`${s.clientId}_${seq}`);
+    // All clients receive the same paused target transition. Only participants
+    // that advertised seek-ready support enter the barrier; a legacy initiator
+    // is not expected to send an acknowledgement it does not understand.
+    const participants=activeSeekParticipants(s.room,s.clientId,Number(s.seekReadyProtocol)>=1);
+    x.playing=false;
+    x.pendingSeek={id:seekId,time:x.time,playing:desiredPlaying,participants,ready:new Set(),startedAt:playbackClock(),timer:null};
+    const pending=x.pendingSeek;
+    pending.timer=setTimeout(()=>{
+      if(x.pendingSeek===pending)finishPendingSeek(s.room,true);
+    },ROOM_SEEK_READY_TIMEOUT_MS);
+    pending.timer?.unref?.();
+    seekReleaseFields={seekPending:true,seekId,seekPlaying:desiredPlaying};
+  }
   if(event==="ratechange"&&Number.isFinite(p.rate)&&p.rate>=0.25&&p.rate<=4)x.rate=p.rate;
   x.controller=s.clientId;x.controllerAt=playbackClock();
   s.lastIntentBase=Number.isFinite(Number(p.baseRevision))?Number(p.baseRevision):x.revision;
   x.revision++;s.lastIntentRevision=x.revision;
-  reply(true,"applied",event,true);return true;
+  reply(true,"applied",event,true,seekReleaseFields);
+  if(event==="seeked"&&Number(s.seekReadyProtocol)<1){
+    // Old senders ignore the pending metadata on their own accepted seek ACK.
+    // Send a direct paused snapshot so a legacy initiator also waits for the
+    // modern followers before the eventual room release.
+    publishPlayback(s.room,"pause",ws);
+  }
+  // A room containing only older clients has no readiness-capable members.
+  // Release immediately after ACK so the compatibility path remains one-phase.
+  if(event==="seeked"&&x.pendingSeek?.participants.size===0)completePendingSeekIfReady(s.room);
+  return true;
 }
 function retainEmptyRoom(room) {
   const x=playbackFor(room);if(x?.idleTimer)clearTimeout(x.idleTimer);
@@ -919,7 +1007,7 @@ function startNavigationTransition(room, initiator, p) {
   broadcast(room, { type: "message", payload: transitionPayload });
   return t;
 }
-function detachSocket(ws, announce = true, removeClient = true, explicit = false, publish = true) {
+function detachSocket(ws, announce = true, removeClient = true, explicit = false, publish = true, preservePendingSeekParticipant = false) {
   const s = clients.get(ws);
   if (!s) return;
   const room = s.room;
@@ -929,6 +1017,7 @@ function detachSocket(ws, announce = true, removeClient = true, explicit = false
   const gracefulNavigation = !!(t && t.required.has(stableId) && !explicit);
   if (room && rooms.has(room)) {
     rooms.get(room).delete(ws);
+    if(!preservePendingSeekParticipant)removePendingSeekParticipant(room,stableId);
     if (gracefulNavigation && announce) startDeparture(room, stableId, s, true);
     if (explicit) {
       highlightStartCoordinator.membershipChanged(room, "participant-left", stableId);
@@ -1011,7 +1100,7 @@ wss.on("connection", ws => {
         if (old && old !== ws) {
           // Same tab, newer socket (reload / network handover): continuity, not a new arrival.
           replacedLiveSocket = clients.get(old)?.room === room;
-          detachSocket(old,!replacedLiveSocket,true,!replacedLiveSocket,!replacedLiveSocket);
+          detachSocket(old,!replacedLiveSocket,true,!replacedLiveSocket,!replacedLiveSocket,replacedLiveSocket);
           try { old.close(4001, "replaced by newer tab connection"); } catch {}
         }
       }
@@ -1028,6 +1117,7 @@ wss.on("connection", ws => {
       s.highlightConsent = m.highlightConsent === true;
       s.highlightStartConsent = m.highlightStartConsent === true;
       s.syncProtocol = Number(m.syncProtocol) || 1;
+      s.seekReadyProtocol = Number(m.seekReadyProtocol) || 0;
       const playback = playbackFor(room,s.syncProtocol >= 2);
       if (playback) {
         if (playback.idleTimer) { clearTimeout(playback.idleTimer); playback.idleTimer = null; }
@@ -1049,6 +1139,10 @@ wss.on("connection", ws => {
       const wasEmpty = set.size === 0;
       if (!roomTargets.has(room) && s.pageUrl) roomTargets.set(room, s.pageUrl);
       set.add(ws);
+      if(playback?.pendingSeek && Number(s.seekReadyProtocol)>=1){
+        playback.pendingSeek.participants.add(String(s.clientId));
+        playback.pendingSeek.ready.delete(String(s.clientId));
+      }
       if (!repeatedJoin && !replacedLiveSocket) {
         highlightStartCoordinator.membershipChanged(room, "participant-joined");
       }
@@ -1092,7 +1186,7 @@ wss.on("connection", ws => {
         "highlight-start-request", "highlight-start-vote", "highlight-start-finish"
       ]);
       if (!roomWideKinds.has(kind) && p.pageKey && s.pageKey && p.pageKey !== s.pageKey) return;
-      if ((kind === "sync" || kind === "buffering") && handlePlaybackMessage(ws,s,p)) return;
+      if ((kind === "sync" || kind === "buffering" || kind === "seek-ready") && handlePlaybackMessage(ws,s,p)) return;
       if (kind === "highlight-start-request") {
         const requestId = String(p.requestId || "").slice(0, 100);
         const result = highlightStartCoordinator.request(s.room, s.clientId || s.id, {
