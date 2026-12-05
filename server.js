@@ -1,6 +1,7 @@
 const http = require("http");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
+const { createRoomGuard, getClientIp, isValidRoomCode, roomAdmission } = require("./room-guard");
 const { normalizeEmail, createEmailUser, authenticateEmail, getUserById, getGoogleUser, createGoogleUser, updateGoogleUser, createSession, resolveSession, revokeSession, publicUser, setPartyIdentity, getAccountPreferences, setQuickReactions, markNotificationsRead } = require("./auth-store");
 const scrapbook = require("./scrapbook-store");
 const { signHighlightMessage, signHighlightInteraction, signHighlightRoomStartProof } = require("./highlight-proof");
@@ -34,6 +35,16 @@ const clientSockets = new Map();
 const navigationTransitions = new Map();
 // One ordered timeline on the existing playback channel.
 const roomPlayback = new Map();
+const roomGuard = createRoomGuard();
+const ROOM_WIDE_MESSAGE_KINDS = new Set([
+  "chat", "sticker", "typing", "presence", "profile", "messageReaction", "reaction",
+  "buffering", "system", "navigate", "transition-ready", "scrapbook-watch-state",
+  "highlight-consent", "highlight-room-consent", "highlight-seek",
+  "highlight-start-request", "highlight-start-vote", "highlight-start-finish"
+]);
+const ROOM_MESSAGE_KINDS = new Set([
+  ...ROOM_WIDE_MESSAGE_KINDS, "sync", "seek-ready"
+]);
 let presenceSerial = 0;
 const NAV_TRANSITION_TTL_MS = 30000;
 const NAV_DISCONNECT_GRACE_MS = 15000;
@@ -442,11 +453,16 @@ const httpServer = http.createServer(async (req, res) => {
   }
 });
 
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({ server: httpServer, maxPayload: 256 * 1024, perMessageDeflate: false });
 
 function norm(s) { return String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6); }
 function randId() { return Math.random().toString(36).slice(2, 10); }
 function send(ws, o) { if (ws.readyState === 1) ws.send(JSON.stringify(o)); }
+function rejectRoomRequest(ws, reason, retryAfterMs = 0) {
+  const closeCode = reason === "not-found" ? 4404 : reason === "already-exists" ? 4409 : reason === "invalid-room" ? 4400 : 4429;
+  send(ws, { type:"room-error", reason, retryAfterMs:Math.max(0,Number(retryAfterMs)||0) });
+  try { ws.close(closeCode, reason); } catch {}
+}
 function broadcast(room, o, skip = null) {
   const set = rooms.get(room); if (!set) return;
   for (const ws of set) if (ws !== skip) send(ws, o);
@@ -1058,38 +1074,84 @@ function detachSocket(ws, announce = true, removeClient = true, explicit = false
   if (removeClient) clients.delete(ws);
 }
 
-wss.on("connection", ws => {
+wss.on("connection", (ws, req) => {
+  const clientIp = getClientIp(req?.headers || {}, req?.socket?.remoteAddress || "");
+  const connectionLimit = roomGuard.checkConnection(clientIp);
+  if (!connectionLimit.allowed) {
+    try { ws.close(4429, "Too many connection attempts"); } catch {}
+    return;
+  }
   const id = randId();
-  clients.set(ws, { id, clientId: null, room: null, pageKey: null, pageUrl: null, profile: null });
+  clients.set(ws, { id, clientId: null, room: null, pageKey: null, pageUrl: null, profile: null, ip:clientIp, lastRateLimitNoticeAt:0 });
   ws.isAlive = true;
   ws.on("pong", () => { ws.isAlive = true; });
   send(ws, { type: "system", text: "SyncParty connected." });
 
   ws.on("message", async raw => {
-    let m; try { m = JSON.parse(raw); } catch { return; }
     const s = clients.get(ws); if (!s) return;
+    let m;
+    try { m = JSON.parse(raw); }
+    catch {
+      if (!roomGuard.checkMalformed(s.id).allowed) {
+        try { ws.close(4429, "Too many invalid messages"); } catch {}
+      }
+      return;
+    }
+    if (!m || typeof m !== "object" || Array.isArray(m) ||
+        !["ping", "join", "message", "leave"].includes(m.type)) {
+      if (!roomGuard.checkMalformed(s.id).allowed) {
+        try { ws.close(4429, "Too many invalid messages"); } catch {}
+      }
+      return;
+    }
 
     // Application-level liveness probe. Lets a client detect its OWN half-open
     // socket quickly (browsers cannot see protocol-level pings).
-    if (m.type === "ping") { send(ws, { type: "pong", t: m.t || Date.now() }); return; }
+    if (m.type === "ping") {
+      const pingLimit = roomGuard.checkMessage(s.clientId || s.id, "ping");
+      if (pingLimit.allowed) send(ws, { type: "pong", t: m.t || Date.now() });
+      return;
+    }
 
     if (m.type === "join") {
       if (s.joinPending) return;
+      const room = norm(m.room);
+      if (!isValidRoomCode(room)) { rejectRoomRequest(ws, "invalid-room"); return; }
+      const requestedId = String(m.clientId || "").trim().slice(0, 128);
+      if (s.clientId && requestedId && requestedId !== s.clientId) return;
+      const clientId = s.clientId || requestedId || s.id;
+      const createRequested = m.create === true;
+      const memberKey = `${room}|${clientId}`;
+      const existingSet = rooms.get(room);
+      const liveMember = !!existingSet && [...existingSet].some(peer => clients.get(peer)?.clientId === clientId);
+      const knownMemberBeforeAuth = liveMember || recentMembers.has(memberKey) || pendingDepartures.has(memberKey);
+      const attemptLimit = roomGuard.checkRoomAttempt({ ip:s.ip, clientId, creating:createRequested, knownMember:knownMemberBeforeAuth });
+      if (!attemptLimit.allowed) { rejectRoomRequest(ws, "rate-limited", attemptLimit.retryAfterMs); return; }
+      const initialAdmission = roomAdmission({ exists:rooms.has(room), createRequested, knownMember:knownMemberBeforeAuth });
+      if (!initialAdmission.allowed) { rejectRoomRequest(ws, initialAdmission.reason); return; }
       s.joinPending = true;
       const requestedAccountId = String(m.profile?.accountId || "").trim().slice(0,128);
       const roomIdentity = await resolveRoomAccount(m.profile, m.accountToken, resolveSession);
       if (ws.readyState !== 1 || clients.get(ws) !== s) return;
       s.joinPending = false;
       s.authenticatedAccountId = roomIdentity.accountId;
+      if (!knownMemberBeforeAuth && roomIdentity.accountId) {
+        const accountLimit = roomGuard.checkAccountRoomAttempt(roomIdentity.accountId, createRequested);
+        if (!accountLimit.allowed) { rejectRoomRequest(ws, "rate-limited", accountLimit.retryAfterMs); return; }
+      }
       if (requestedAccountId && !roomIdentity.verified) {
         send(ws, { type:"room-auth-warning", reason:roomIdentity.reason });
       }
-      const room = norm(m.room); if (room.length !== 6) return;
-      const requestedId = String(m.clientId || "").trim().slice(0, 128);
+      // Re-check after account verification: concurrent create attempts for the
+      // same code must not both pass the earlier preflight check.
+      const currentSet = rooms.get(room);
+      const nowLiveMember = !!currentSet && [...currentSet].some(peer => clients.get(peer)?.clientId === clientId);
+      const nowKnownMember = nowLiveMember || recentMembers.has(memberKey) || pendingDepartures.has(memberKey);
+      const finalAdmission = roomAdmission({ exists:rooms.has(room), createRequested, knownMember:nowKnownMember });
+      if (!finalAdmission.allowed) { rejectRoomRequest(ws, finalAdmission.reason); return; }
+      if (finalAdmission.create) rooms.set(room, new Set());
       // Bind identity once per socket. Repeated join cannot leave an old map
       // entry or change the author of later presence/chat messages.
-      if (s.clientId && requestedId && requestedId !== s.clientId) return;
-      const clientId = s.clientId || requestedId || s.id;
       let replacedLiveSocket = false;
       const repeatedJoin = s.room === room;
       const navKnown = !!activeTransition(room)?.participants.has(clientId);
@@ -1177,16 +1239,32 @@ wss.on("connection", ws => {
       const p = m.payload;
       if (!p || typeof p !== "object") return;
 
-      const kind = String(p.kind || "");
+      const kind = typeof p.kind === "string" ? p.kind : "";
+      // Only known room protocol messages are relayed. This also bounds the
+      // rate-limit key space and prevents arbitrary large attacker strings
+      // from being retained in the in-memory bucket map.
+      if (!ROOM_MESSAGE_KINDS.has(kind)) return;
       // Connection transitions are relay-owned, never peer-supplied.
       if (kind === "peer-connection") return;
-      const roomWideKinds = new Set([
-        "chat", "sticker", "typing", "presence", "profile",
-        "messageReaction", "reaction", "buffering", "system", "navigate", "transition-ready", "scrapbook-watch-state", "highlight-consent", "highlight-seek",
-        "highlight-start-request", "highlight-start-vote", "highlight-start-finish"
-      ]);
-      if (!roomWideKinds.has(kind) && p.pageKey && s.pageKey && p.pageKey !== s.pageKey) return;
-      if ((kind === "sync" || kind === "buffering" || kind === "seek-ready") && handlePlaybackMessage(ws,s,p)) return;
+      if (!ROOM_WIDE_MESSAGE_KINDS.has(kind) && p.pageKey && s.pageKey && p.pageKey !== s.pageKey) return;
+      if (kind === "sync" || kind === "buffering" || kind === "seek-ready") {
+        if (handlePlaybackMessage(ws,s,p)) return;
+        const fallbackLimit = roomGuard.checkLegacyPlayback(s.authenticatedAccountId || s.clientId || s.id);
+        if (!fallbackLimit.allowed) {
+          send(ws, { type:"rate-limited", scope:kind, retryAfterMs:fallbackLimit.retryAfterMs });
+          return;
+        }
+      }
+      const messageLimit = roomGuard.checkMessage(s.authenticatedAccountId || s.clientId || s.id, kind);
+      if (!messageLimit.allowed) {
+        const now = Date.now();
+        if (now - (s.lastRateLimitNoticeAt || 0) >= 5000) {
+          s.lastRateLimitNoticeAt = now;
+          send(ws, { type:"rate-limited", scope:kind, retryAfterMs:messageLimit.retryAfterMs });
+        }
+        return;
+      }
+      if (kind === "chat" && String(p.text || "").length > 300) return;
       if (kind === "highlight-start-request") {
         const requestId = String(p.requestId || "").slice(0, 100);
         const result = highlightStartCoordinator.request(s.room, s.clientId || s.id, {
@@ -1329,6 +1407,7 @@ wss.on("connection", ws => {
 });
 
 setInterval(() => {
+  roomGuard.sweep();
   for (const [room, t] of navigationTransitions) {
     if (Date.now() > t.expiresAt) {
       navigationTransitions.delete(room);
