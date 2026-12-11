@@ -407,7 +407,8 @@ const httpServer = http.createServer(async (req, res) => {
     if (path === "/api/scrapbook/highlights/records" && req.method === "GET") {
       const user=await requireUser(req,res); if(!user)return;
       const scope=u.searchParams.get("scope")==="shared"?"shared":"personal";
-      json(res,200,{ok:true,highlights:await scrapbook.listHighlights(user.id,scope)});return;
+      const includeHidden=scope==="shared" && u.searchParams.get("includeHidden")==="1";
+      json(res,200,{ok:true,highlights:await scrapbook.listHighlights(user.id,scope,{includeHidden})});return;
     }
     if (path === "/api/scrapbook/highlights" && req.method === "POST") {
       const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
@@ -423,6 +424,46 @@ const httpServer = http.createServer(async (req, res) => {
     if (path === "/api/scrapbook/highlights/remove" && req.method === "POST") {
       const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
       json(res,200,{ok:true,...await scrapbook.removeHighlight(user.id,b.highlightId)});return;
+    }
+    if (path === "/api/scrapbook/highlights/edit" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.editHighlight(user.id,b.highlightId,b);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
+    }
+    if (path === "/api/scrapbook/highlights/hide" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.hideSharedHighlight(user.id,b.highlightId);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
+    }
+    if (path === "/api/scrapbook/highlights/unhide" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.unhideSharedHighlight(user.id,b.highlightId);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
+    }
+    if (path === "/api/scrapbook/highlights/removal-requests" && req.method === "GET") {
+      const user=await requireUser(req,res); if(!user)return;
+      json(res,200,{ok:true,requests:await scrapbook.listSharedHighlightRemovalRequests(user.id)});return;
+    }
+    if (path === "/api/scrapbook/highlights/removal-request" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.requestSharedHighlightRemoval(user.id,b.highlightId);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
+    }
+    if (path === "/api/scrapbook/highlights/removal-request/respond" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.respondSharedHighlightRemoval(user.id,b.highlightId,b.decision);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
+    }
+    if (path === "/api/scrapbook/highlights/removal-request/cancel" && req.method === "POST") {
+      const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
+      const result=await scrapbook.cancelSharedHighlightRemoval(user.id,b.highlightId);
+      if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
+      json(res,200,{ok:true,...result});return;
     }
     if (path === "/api/scrapbook/highlights" && req.method === "GET") {
       const user=await requireUser(req,res); if(!user)return;
@@ -599,11 +640,11 @@ const highlightStartCoordinator = createHighlightConsentCoordinator({
     for (const ws of rooms.get(room) || []) {
       const s = clients.get(ws);
       if (!s || s.room !== room || ws.readyState !== 1 || clientSockets.get(s.clientId) !== ws) continue;
-      // A prior /highlights opt-in only covers that participant's content.
-      // Room-start approval is separate and must have been explicitly granted
-      // in an earlier in-room consent prompt.
+      // Remembered room-start permission is independent of message-content
+      // permission. A participant may approve a future room start while still
+      // opting their own messages out of capture.
       result.push({ id:s.clientId || s.id, accountId:s.profile?.accountId || null,
-        name:s.profile?.name || "Guest", consent:s.highlightConsent === true && s.highlightStartConsent === true });
+        name:s.profile?.name || "Guest", rememberedStartConsent:s.highlightStartConsent === true });
     }
     return result;
   },
@@ -612,6 +653,7 @@ const highlightStartCoordinator = createHighlightConsentCoordinator({
   },
   onApproved(room, participantIds, details = {}) {
     const required = new Set(participantIds);
+    const remembered = new Set(Array.isArray(details.rememberedParticipantIds) ? details.rememberedParticipantIds.map(String) : []);
     const live = new Map();
     for (const ws of rooms.get(room) || []) {
       const s = clients.get(ws);
@@ -638,9 +680,12 @@ const highlightStartCoordinator = createHighlightConsentCoordinator({
       }))
     });
     if (!roomConsentProof) return false;
-    for (const { state } of participants) {
-      state.highlightConsent = true;
-      state.highlightStartConsent = true;
+    for (const { id, state } of participants) {
+      // The room-start vote approves this capture only. Persist a future
+      // room-start preference solely for participants who had already opted
+      // in or explicitly checked the remember box in this round. Message
+      // inclusion is never changed by room-start consent.
+      if (remembered.has(String(id))) state.highlightStartConsent = true;
     }
     broadcastPeers(room);
     return { roomConsentProof };
@@ -1177,7 +1222,8 @@ wss.on("connection", (ws, req) => {
       s.pageUrl = normalizeUrl(m.pageUrl);
       s.profile = sanitizeProfile(m.profile, s.authenticatedAccountId);
       s.highlightConsent = m.highlightConsent === true;
-      s.highlightStartConsent = m.highlightStartConsent === true;
+      s.highlightStartConsentVersion = Number(m.highlightStartConsentVersion) || 0;
+      s.highlightStartConsent = s.highlightStartConsentVersion >= 2 && m.highlightStartConsent === true;
       s.syncProtocol = Number(m.syncProtocol) || 1;
       s.seekReadyProtocol = Number(m.seekReadyProtocol) || 0;
       const playback = playbackFor(room,s.syncProtocol >= 2);
@@ -1284,10 +1330,18 @@ wss.on("connection", (ws, req) => {
         return;
       }
       if (kind === "highlight-start-vote") {
-        // A single positive vote is provisional. The coordinator's unanimous
-        // onApproved callback is the only place that remembers room consent
-        // for every participant; cancelled rounds leave no partial opt-ins.
-        highlightStartCoordinator.vote(s.room, s.clientId || s.id, p.requestId, p.accepted === true);
+        // A single positive vote is provisional. Remembered permission is
+        // written by the approving client only when it explicitly checked
+        // "remember my approval"; a cancelled round writes nothing.
+        if (p.accepted === true && (s.highlightStartConsentVersion < 2 || Number(p.consentProtocolVersion) < 2)) {
+          // Legacy clients could auto-vote from a preference that earlier
+          // releases saved without an explicit "remember" choice. Require the
+          // versioned consent flow before accepting any positive vote.
+          highlightStartCoordinator.membershipChanged(s.room, "consent-version-required", s.clientId || s.id);
+          return;
+        }
+        highlightStartCoordinator.vote(s.room, s.clientId || s.id, p.requestId, p.accepted === true,
+          p.accepted === true && Number(p.consentProtocolVersion) >= 2 && p.remember === true);
         return;
       }
       if (kind === "highlight-start-finish") {
@@ -1298,18 +1352,22 @@ wss.on("connection", (ws, req) => {
       // These are server-to-client notifications, never client commands.
       if (kind.startsWith("highlight-start-")) return;
       if (kind === "highlight-consent") {
+        // Message inclusion is independent from remembered permission to start
+        // future room captures. Revoking message inclusion must not revoke a
+        // separate room-start preference.
         s.highlightConsent = p.enabled === true;
-        if (!s.highlightConsent) s.highlightStartConsent = false;
-        highlightStartCoordinator.updateConsent(s.room, s.clientId || s.id, s.highlightConsent);
+        // Do not feed this preference into the room-start coordinator: a
+        // message-inclusion change must not cancel or approve a room request.
         broadcastPeers(s.room);
         return;
       }
       if (kind === "highlight-room-consent") {
-        // Restore this socket's own persisted preference after an account
-        // switch. A positive update never counts as a vote in a pending round;
-        // only highlight-start-vote can approve that specific request.
+        // Only the versioned client has the optional, explicit remembered
+        // preference. Older clients' legacy value was auto-saved after any
+        // unanimous round and is deliberately ignored.
+        if (s.highlightStartConsentVersion < 2) return;
         s.highlightStartConsent = p.enabled === true;
-        highlightStartCoordinator.updateConsent(s.room, s.clientId || s.id, s.highlightConsent && s.highlightStartConsent);
+        highlightStartCoordinator.updateConsent(s.room, s.clientId || s.id, s.highlightStartConsent === true);
         broadcastPeers(s.room);
         return;
       }

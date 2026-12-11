@@ -999,7 +999,8 @@ function normalizeHighlightRecord(input) {
 function highlightRowView(row) {
   return {
     id: row.id, ownerId: row.user_id, scope: row.scope, relationId: row.relation_id || null,
-    requestId: row.request_id, data: row.data || {}, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0)
+    requestId: row.request_id, data: row.data || {}, createdAt: Number(row.created_at || 0), updatedAt: Number(row.updated_at || 0),
+    ...(typeof row.hiddenForUser === "boolean" ? { hiddenForUser:row.hiddenForUser } : {})
   };
 }
 async function resolveHighlightArtwork(record) {
@@ -1094,7 +1095,7 @@ async function createHighlight(userId, input) {
   // becoming PERSONAL and invisible to the partner after a refresh.
   let activeRelation = null;
   const relationLookupWasUncertain = input?.storyLookupStatus === "unavailable" || input?.storyLookupStatus === "unknown";
-  const candidateRelation = requestedRelationId || relationLookupWasUncertain
+  const candidateRelation = (requestedRelationId || relationLookupWasUncertain)
     ? await getActiveRelationRow(ownerId) : null;
   if (candidateRelation && isActiveRelationRow(candidateRelation) &&
       (!requestedRelationId || String(candidateRelation.id) === requestedRelationId)) {
@@ -1175,7 +1176,7 @@ async function createHighlight(userId, input) {
     sharedReason:requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null
   };
 }
-async function listHighlights(userId, scope = "personal") {
+async function listHighlights(userId, scope = "personal", options = {}) {
   const sb = getSupabaseAdmin();
   let query = sb.from("scrapbook_highlights").select("*").eq("scope", scope).is("deleted_at", null);
   if (scope === "personal") query = query.eq("user_id", String(userId));
@@ -1188,7 +1189,18 @@ async function listHighlights(userId, scope = "personal") {
   }
   const { data, error } = await query.order("created_at", { ascending: false }).limit(200);
   if (error) throw error;
-  const rows = data || [];
+  let rows = data || [];
+  if (scope === "shared" && rows.length) {
+    const { data:hiddenRows, error:hiddenError } = await sb.from("scrapbook_highlight_hidden")
+      .select("highlight_id").eq("user_id", String(userId));
+    if (hiddenError) throw hiddenError;
+    const hiddenIds = new Set((hiddenRows || []).map(item => String(item.highlight_id)));
+    if (options.includeHidden === true) {
+      rows = rows.map(row => ({ ...row, hiddenForUser:hiddenIds.has(String(row.id)) }));
+    } else {
+      rows = rows.filter(row => !hiddenIds.has(String(row.id)));
+    }
+  }
   // Lazily repair older Highlight cards that were saved before canonical
   // artwork resolution existed. Cap work per list request and update only the
   // existing JSON data; ownership, scope, timestamps and message history stay intact.
@@ -1252,9 +1264,134 @@ async function shareHighlight(userId, highlightId) {
 async function removeHighlight(userId, highlightId) {
   const sb = getSupabaseAdmin();
   const t = now();
-  const { data, error } = await sb.from("scrapbook_highlights").update({ deleted_at: t, updated_at: t }).eq("id", String(highlightId)).eq("user_id", String(userId)).is("deleted_at", null).select("id");
+  const row = await q(sb.from("scrapbook_highlights").select("*").eq("id", String(highlightId)).is("deleted_at", null).maybeSingle());
+  if (!row) return { removed:false };
+  if (row.scope === "shared") {
+    const access = await highlightForMember(userId, highlightId);
+    if (access.error) return { removed:false };
+    throw Object.assign(new Error("Shared Our Story Highlights must be removed by mutual approval. Use a removal request."), { status:409 });
+  }
+  if (String(row.user_id) !== String(userId)) return { removed:false };
+  const { data, error } = await sb.from("scrapbook_highlights").update({ deleted_at:t, updated_at:t })
+    .eq("id", String(highlightId)).eq("user_id", String(userId)).is("deleted_at", null).select("id");
   if (error) throw error;
-  return { removed: (data || []).length > 0 };
+  return { removed:(data || []).length > 0 };
+}
+
+async function highlightForMember(userId, highlightId) {
+  const sb = getSupabaseAdmin();
+  const row = await q(sb.from("scrapbook_highlights").select("*").eq("id", String(highlightId)).is("deleted_at", null).maybeSingle());
+  if (!row) return { error:"Highlight not found.", status:404 };
+  if (row.scope === "personal") return String(row.user_id) === String(userId) ? { row, relation:null } : { error:"Highlight not found.", status:404 };
+  const relation = await getRelationById(row.relation_id);
+  if (!relation || ![String(relation.user1_id),String(relation.user2_id)].includes(String(userId))) return { error:"Highlight not found.", status:404 };
+  return { row, relation };
+}
+
+async function editHighlight(userId, highlightId, patch = {}) {
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error) return access;
+  const { row } = access;
+  const title = Object.prototype.hasOwnProperty.call(patch,"title")
+    ? highlightText(patch.title,100).trim() : highlightText(row.data?.title,100).trim();
+  const note = Object.prototype.hasOwnProperty.call(patch,"note")
+    ? highlightText(patch.note,1000).trim() : highlightText(row.data?.note,1000).trim();
+  if (!title) return { error:"A Highlight title is required.", status:400 };
+  if (patch.expectedUpdatedAt != null && Number(patch.expectedUpdatedAt) !== Number(row.updated_at)) {
+    return { error:"This Highlight changed elsewhere. Refresh before editing again.", status:409 };
+  }
+  const editAt = Math.max(now(), Number(row.updated_at || 0) + 1);
+  const data = { ...(row.data || {}), title, note, lastEditedBy:String(userId), lastEditedAt:editAt };
+  let update = await getSupabaseAdmin().from("scrapbook_highlights").update({ data, updated_at:editAt })
+    .eq("id",String(highlightId)).eq("updated_at",Number(row.updated_at)).is("deleted_at",null).select("*").maybeSingle();
+  if (update.error) throw update.error;
+  if (!update.data) return { error:"This Highlight changed elsewhere. Refresh before editing again.", status:409 };
+  return { highlight:highlightRowView(update.data) };
+}
+
+async function hideSharedHighlight(userId, highlightId) {
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error) return access;
+  if (access.row.scope !== "shared") return { error:"Only shared Our Story Highlights can be hidden this way.", status:400 };
+  const sb = getSupabaseAdmin();
+  const { error } = await sb.from("scrapbook_highlight_hidden").upsert({
+    highlight_id:String(highlightId), user_id:String(userId), hidden_at:now()
+  }, { onConflict:"highlight_id,user_id" });
+  if (error) throw error;
+  return { hidden:true };
+}
+
+async function unhideSharedHighlight(userId, highlightId) {
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error) return access;
+  if (access.row.scope !== "shared") return { error:"Only shared Our Story Highlights can be restored here.", status:400 };
+  const { error } = await getSupabaseAdmin().from("scrapbook_highlight_hidden").delete()
+    .eq("highlight_id",String(highlightId)).eq("user_id",String(userId));
+  if (error) throw error;
+  return { hidden:false };
+}
+
+async function listSharedHighlightRemovalRequests(userId) {
+  const { data, error } = await getSupabaseAdmin().from("scrapbook_highlight_removal_requests").select("*")
+    .or(`requester_id.eq.${String(userId)},recipient_id.eq.${String(userId)}`)
+    .order("updated_at",{ascending:false}).limit(100);
+  if (error) throw error;
+  return data || [];
+}
+
+async function requestSharedHighlightRemoval(userId, highlightId) {
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error) return access;
+  const { row, relation } = access;
+  if (row.scope !== "shared" || !relation) return { error:"This is not a shared Our Story Highlight.", status:400 };
+  const recipientId = String(relation.user1_id) === String(userId) ? String(relation.user2_id) : String(relation.user1_id);
+  const sb = getSupabaseAdmin();
+  const existing = await q(sb.from("scrapbook_highlight_removal_requests").select("*")
+    .eq("highlight_id",String(highlightId)).maybeSingle());
+  if (existing?.status === "pending") return { error:"A removal request is already waiting for your partner.", status:409, request:existing };
+  const request = { highlight_id:String(highlightId), requester_id:String(userId), recipient_id:recipientId, status:"pending", created_at:now(), updated_at:now() };
+  const result = existing
+    ? await sb.from("scrapbook_highlight_removal_requests").update(request).eq("highlight_id",String(highlightId)).select("*").single()
+    : await sb.from("scrapbook_highlight_removal_requests").insert(request).select("*").single();
+  if (result.error) {
+    if (String(result.error.code) === "23505") return { error:"A removal request is already waiting for your partner.", status:409 };
+    throw result.error;
+  }
+  return { request:result.data };
+}
+
+async function respondSharedHighlightRemoval(userId, highlightId, decision) {
+  const sb = getSupabaseAdmin();
+  const request = await q(sb.from("scrapbook_highlight_removal_requests").select("*")
+    .eq("highlight_id",String(highlightId)).eq("recipient_id",String(userId)).eq("status","pending").maybeSingle());
+  if (!request) return { error:"No pending removal request was found.", status:404 };
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error || access.row.scope !== "shared") return { error:"Highlight not found.", status:404 };
+  if (decision === "approve") {
+    // One database transaction changes the request and soft-deletes the shared
+    // record. This avoids a half-approved state if either write fails.
+    const { data, error } = await sb.rpc("sp_approve_shared_highlight_removal", {
+      p_highlight_id:String(highlightId), p_user_id:String(userId)
+    });
+    if (error) throw error;
+    if (data !== true) return { error:"This request was already handled or the Highlight is no longer available.", status:409 };
+    const updated = await q(sb.from("scrapbook_highlight_removal_requests").select("*")
+      .eq("highlight_id",String(highlightId)).maybeSingle());
+    return { request:updated, removed:true };
+  }
+  if (decision !== "decline") return { error:"Choose approve or decline.", status:400 };
+  const { data, error } = await sb.from("scrapbook_highlight_removal_requests").update({ status:"declined", updated_at:now() })
+    .eq("highlight_id",String(highlightId)).eq("recipient_id",String(userId)).eq("status","pending").select("*").maybeSingle();
+  if (error) throw error;
+  if (!data) return { error:"This request was already handled.", status:409 };
+  return { request:data, removed:false };
+}
+
+async function cancelSharedHighlightRemoval(userId, highlightId) {
+  const { data, error } = await getSupabaseAdmin().from("scrapbook_highlight_removal_requests").update({ status:"cancelled", updated_at:now() })
+    .eq("highlight_id",String(highlightId)).eq("requester_id",String(userId)).eq("status","pending").select("*").maybeSingle();
+  if (error) throw error;
+  return data ? { request:data, cancelled:true } : { error:"No pending request you can cancel was found.", status:404 };
 }
 
 async function getHighlights(userId) {
@@ -2979,6 +3116,9 @@ module.exports = {
   listInvites,
   respondInvite,
   getHighlights,
-  createHighlight, listHighlights, shareHighlight, removeHighlight, normalizeHighlightRecord,
+  createHighlight, listHighlights, shareHighlight, removeHighlight, editHighlight,
+  hideSharedHighlight, unhideSharedHighlight, listSharedHighlightRemovalRequests,
+  requestSharedHighlightRemoval, respondSharedHighlightRemoval, cancelSharedHighlightRemoval,
+  normalizeHighlightRecord,
   rowToInvite
 };

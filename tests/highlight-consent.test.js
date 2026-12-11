@@ -4,16 +4,16 @@ const assert = require('node:assert/strict');
 const { createHighlightConsentCoordinator } = require('../highlight-consent');
 
 const participants = [
-  { id:'client-a', name:'Alex', consent:false },
-  { id:'client-b', name:'Maya', consent:false },
-  { id:'client-c', name:'Guest', consent:false }
+  { id:'client-a', name:'Alex', rememberedStartConsent:false },
+  { id:'client-b', name:'Maya', rememberedStartConsent:false },
+  { id:'client-c', name:'Guest', rememberedStartConsent:false }
 ];
 const events = [];
 const approved = [];
 const coordinator = createHighlightConsentCoordinator({
   getParticipants:() => participants.map(item => ({ ...item })),
   broadcast:(room,payload) => events.push({ room,payload }),
-  onApproved:(room,ids) => { approved.push({room,ids:[...ids]}); return true; }
+  onApproved:(room,ids,details) => { approved.push({room,ids:[...ids],remembered:[...(details?.rememberedParticipantIds||[])]}); return true; }
 });
 const media = { mediaId:'episode-1', title:'Example Show S1E2', positionSeconds:121.25 };
 
@@ -42,6 +42,7 @@ result = coordinator.vote('ROOM01','client-c','hl_consent_test_01',true);
 assert.equal(result.approved,true);
 assert.equal(approved.length,1);
 assert.deepEqual(approved[0].ids.sort(),['client-a','client-b','client-c']);
+assert.deepEqual(approved[0].remembered,[],'one-time votes are not remembered unless explicitly requested');
 assert.equal(events.at(-1).payload.kind,'highlight-start-approved');
 assert.deepEqual(coordinator.getActive('ROOM01'),{initiatorId:'client-a',captureRequestId:'hl_consent_test_01'},
   'unanimous approval holds a single active Highlight lock for the room');
@@ -67,7 +68,7 @@ assert.equal(coordinator.finish('ROOM01','client-a','hl_consent_test_01'),true,
 assert.equal(coordinator.getActive('ROOM01'),null);
 
 // A single decline immediately cancels the round; no capture is approved.
-participants.forEach(item => { item.consent = false; });
+participants.forEach(item => { item.rememberedStartConsent = false; });
 result = coordinator.request('ROOM01','client-a',{requestId:'hl_consent_decline_02',media});
 assert.equal(result.pending,true);
 coordinator.vote('ROOM01','client-a','hl_consent_decline_02',true);
@@ -81,20 +82,21 @@ assert.equal(coordinator.vote('ROOM01','client-c','hl_consent_decline_02',true).
 
 // A previously saved IN-ROOM start permission counts as an existing agreement.
 // The server receives this separately from the /highlights message preference.
-participants[0].consent = true;
-participants[1].consent = true;
-participants[2].consent = false;
+participants[0].rememberedStartConsent = true;
+participants[1].rememberedStartConsent = true;
+participants[2].rememberedStartConsent = false;
 result = coordinator.request('ROOM01','client-a',{requestId:'hl_consent_saved_03',media});
 assert.equal(result.pending,true);
 assert.equal(events.at(-1).payload.acceptedCount,2);
 assert.equal(coordinator.vote('ROOM01','client-c','hl_consent_saved_03',true).approved,true);
 assert.equal(approved.length,2);
+assert.deepEqual(approved[1].remembered.sort(),['client-a','client-b'],'only participants with an existing saved room-start preference remain remembered');
 assert.equal(coordinator.getActive('ROOM01').captureRequestId,'hl_consent_saved_03');
 coordinator.finish('ROOM01','client-a','hl_consent_saved_03');
 
 // Enabling the general /highlights preference while a request is pending is
 // not consent to this particular start. The room prompt still requires a vote.
-participants.forEach(item => { item.consent = false; });
+participants.forEach(item => { item.rememberedStartConsent = false; });
 result = coordinator.request('ROOM01','client-a',{requestId:'hl_consent_preference_03b',media});
 assert.equal(result.pending,true);
 coordinator.updateConsent('ROOM01','client-b',true);
@@ -106,7 +108,7 @@ assert.equal(approved.length,2);
 
 // Membership changes invalidate the consent snapshot, so a late joiner cannot
 // be silently included after the others already agreed.
-participants.forEach(item => { item.consent = false; });
+participants.forEach(item => { item.rememberedStartConsent = false; });
 result = coordinator.request('ROOM01','client-a',{requestId:'hl_consent_membership_04',media});
 assert.equal(result.pending,true);
 assert.equal(coordinator.membershipChanged('ROOM01','participant-joined'),true);
@@ -119,8 +121,8 @@ assert.equal(approved.length,2);
 // an account switch. The relay re-reads the current authenticated identity
 // snapshot immediately before committing unanimous approval.
 let identityParticipants = [
-  { id:'identity-a', accountId:'account-a', name:'Alex', consent:true },
-  { id:'identity-b', accountId:'account-b', name:'Maya', consent:false }
+  { id:'identity-a', accountId:'account-a', name:'Alex', rememberedStartConsent:true },
+  { id:'identity-b', accountId:'account-b', name:'Maya', rememberedStartConsent:false }
 ];
 const identityEvents = [];
 let identityApproved = 0;
@@ -133,14 +135,29 @@ assert.equal(identityCoordinator.request('ROOM04','identity-a',{
   requestId:'hl_consent_identity_switch_10',media
 }).pending,true);
 identityParticipants = [
-  { id:'identity-a', accountId:'account-a', name:'Alex', consent:true },
-  { id:'identity-b', accountId:'account-c', name:'Maya', consent:false }
+  { id:'identity-a', accountId:'account-a', name:'Alex', rememberedStartConsent:true },
+  { id:'identity-b', accountId:'account-c', name:'Maya', rememberedStartConsent:false }
 ];
 const identityResult = identityCoordinator.vote('ROOM04','identity-b','hl_consent_identity_switch_10',true);
 assert.equal(identityResult.approved,false,'a changed account cannot complete a vote made under the old account identity');
 assert.equal(identityEvents.at(-1).kind,'highlight-start-cancelled');
 assert.equal(identityEvents.at(-1).reason,'participant-identity-changed');
 assert.equal(identityApproved,0,'the server approval/signing callback is never run after an identity switch');
+
+// A participant may explicitly remember this approval, without remembering
+// the other participants' one-time votes.
+const rememberEvents=[];
+const rememberDetails=[];
+const rememberCoordinator=createHighlightConsentCoordinator({
+  getParticipants:()=>[{id:'remember-a',accountId:'account-a',rememberedStartConsent:false},{id:'remember-b',accountId:'account-b',rememberedStartConsent:false}],
+  broadcast:(room,payload)=>rememberEvents.push(payload),
+  onApproved:(room,ids,details)=>{rememberDetails.push(details);return true;}
+});
+assert.equal(rememberCoordinator.request('ROOM05','remember-a',{requestId:'hl_consent_remember_11',media}).pending,true);
+rememberCoordinator.vote('ROOM05','remember-a','hl_consent_remember_11',true,true);
+rememberCoordinator.vote('ROOM05','remember-b','hl_consent_remember_11',true,false);
+assert.deepEqual(rememberDetails[0].rememberedParticipantIds,['remember-a'],'only the participant who checked remember is included in the saved preference set');
+assert(!("remembered" in rememberEvents.at(-1).participants.find(item=>item.id==="remember-a")), "room-wide approval does not reveal a participant's saved-preference choice");
 
 // Invalid metadata and requests by non-members are rejected.
 assert.equal(coordinator.request('ROOM01','client-outsider',{requestId:'hl_consent_invalid_05',media}).ok,false);
@@ -152,7 +169,7 @@ assert.equal(coordinator.request('ROOM01','client-a',{requestId:'hl_consent_inva
 let timeoutTask = null;
 const timeoutEvents = [];
 const timeoutCoordinator = createHighlightConsentCoordinator({
-  getParticipants:() => [{id:'timeout-a',name:'Alex',consent:false},{id:'timeout-b',name:'Maya',consent:false}],
+  getParticipants:() => [{id:'timeout-a',name:'Alex',rememberedStartConsent:false},{id:'timeout-b',name:'Maya',rememberedStartConsent:false}],
   broadcast:(room,payload) => timeoutEvents.push(payload),
   onApproved:() => { throw new Error('approval must not happen after timeout'); },
   schedule:(fn,ms) => { timeoutTask={fn,ms}; return {unref(){}}; },
@@ -170,7 +187,7 @@ assert.equal(timeoutCoordinator.vote('ROOM02','timeout-b','hl_consent_timeout_08
 // Signing/approval failure must fail closed and never broadcast an approval.
 const failedApprovalEvents=[];
 const failedApprovalCoordinator=createHighlightConsentCoordinator({
-  getParticipants:() => [{id:'fail-a',name:'Alex',consent:true}],
+  getParticipants:() => [{id:'fail-a',name:'Alex',rememberedStartConsent:true}],
   broadcast:(room,payload)=>failedApprovalEvents.push(payload),
   onApproved:()=>null
 });

@@ -152,7 +152,8 @@ function createHighlightConsentCoordinator({
         media:{ ...round.media },
         participants:[...round.participants].map(([id, participant]) => ({
           clientId:id, accountId:participant?.accountId == null ? null : String(participant.accountId)
-        }))
+        })),
+        rememberedParticipantIds:[...(round.remembered || new Set())]
       });
     } catch { approvalResult = false; }
     if (approvalResult === false || approvalResult == null) {
@@ -251,7 +252,8 @@ function createHighlightConsentCoordinator({
       media,
       resumeExisting,
       participants,
-      votes: new Map([...participants].map(([id, item]) => [id, item?.consent === true])),
+      votes: new Map([...participants].map(([id, item]) => [id, item?.rememberedStartConsent === true])),
+      remembered: new Set([...participants].filter(([, item]) => item?.rememberedStartConsent === true).map(([id]) => id)),
       createdAt,
       expiresAt: createdAt + Math.max(1000, Number(ttlMs) || DEFAULT_TTL_MS),
       timer: null
@@ -269,7 +271,7 @@ function createHighlightConsentCoordinator({
     return { ok: true, pending: true };
   }
 
-  function vote(room, participantId, requestId, accepted) {
+  function vote(room, participantId, requestId, accepted, remember = false) {
     const key = String(room || '');
     const round = pending.get(key);
     const id = cleanText(participantId, 128);
@@ -280,6 +282,7 @@ function createHighlightConsentCoordinator({
       cancel(key, 'declined', round.requestId);
       return { ok: true, cancelled: true };
     }
+    if (remember === true) round.remembered.add(id);
     if (round.votes.get(id) === true) return { ok: true, duplicate: true, pending: true };
     round.votes.set(id, true);
     if ([...round.votes.values()].every(Boolean)) {

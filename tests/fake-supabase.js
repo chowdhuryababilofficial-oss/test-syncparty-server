@@ -8,7 +8,9 @@ const tables = {
   relations: [],
   invites: [],
   scrapbook_entries: [],
-  scrapbook_highlights: []
+  scrapbook_highlights: [],
+  scrapbook_highlight_hidden: [],
+  scrapbook_highlight_removal_requests: []
 };
 
 const UNIQUE = {
@@ -16,6 +18,8 @@ const UNIQUE = {
   relations: [['user1_id', 'user2_id']],
   scrapbook_entries: [['user_id', 'scope', 'source_key']],
   scrapbook_highlights: [['user_id', 'request_id']],
+  scrapbook_highlight_hidden: [['highlight_id','user_id']],
+  scrapbook_highlight_removal_requests: [['highlight_id']],
   // Scrapbook v2 keys, mirroring supabase-schema.sql section 9.
   story_chapters: [['id'], ['relation_id', 'chapter_no']],
   shared_memories: [['id'], ['chapter_id', 'source_key', 'journey_version']],
@@ -103,6 +107,7 @@ class Query {
   insert(payload) { this.op = 'insert'; this.payload = payload; return this; }
   update(payload) { this.op = 'update'; this.payload = payload; return this; }
   delete() { this.op = 'delete'; return this; }
+  upsert(payload, options = {}) { this.op = 'upsert'; this.payload = payload; this.conflict = String(options.onConflict || '').split(',').filter(Boolean); return this; }
 
   rows() {
     let rows = tables[this.table] || [];
@@ -137,6 +142,16 @@ class Query {
         inserted.push(stored);
       }
       return { data: clone(inserted.length === 1 ? inserted[0] : inserted), error: null };
+    }
+    if (this.op === 'upsert') {
+      const incoming = Array.isArray(this.payload) ? this.payload : [this.payload];
+      const output=[];
+      for (const item of incoming) {
+        const existing=(tables[this.table]||[]).find(row=>this.conflict.length && this.conflict.every(key=>String(row[key])===String(item[key])));
+        if (existing) { Object.assign(existing,clone(item)); output.push(existing); }
+        else { const stored=clone(item); tables[this.table].push(stored); output.push(stored); }
+      }
+      return { data:clone(output.length===1?output[0]:output), error:null };
     }
     if (this.op === 'update') {
       const rows = this.rows();
@@ -215,6 +230,17 @@ function guardState(old, next) {
 }
 const same = (a, b) => (a == null && b == null) || (a != null && b != null && (typeof a === 'number' || typeof b === 'number' ? Number(a) === Number(b) : String(a) === String(b)));
 const RPC = {
+  sp_approve_shared_highlight_removal: ({p_highlight_id,p_user_id}) => {
+    const request=T('scrapbook_highlight_removal_requests').find(r=>String(r.highlight_id)===String(p_highlight_id)&&String(r.recipient_id)===String(p_user_id)&&r.status==='pending');
+    const highlight=T('scrapbook_highlights').find(r=>String(r.id)===String(p_highlight_id)&&r.scope==='shared'&&r.deleted_at==null);
+    if(!request||!highlight)return false;
+    const relation=T('relations').find(r=>String(r.id)===String(highlight.relation_id));
+    const members=relation&&((String(relation.user1_id)===String(request.requester_id)&&String(relation.user2_id)===String(request.recipient_id))||
+      (String(relation.user2_id)===String(request.requester_id)&&String(relation.user1_id)===String(request.recipient_id)));
+    if(!members)return false;
+    const at=Date.now(); request.status='approved'; request.updated_at=at; highlight.deleted_at=at; highlight.updated_at=at;
+    return true;
+  },
   sp_account_notifications_read: ({ p_user_id, p_ids }) => {
     if (!T('users').some(u => u.id === p_user_id)) throw new RpcError('23503', 'Account not found');
     const at = Date.now(); let added = 0;

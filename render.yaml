@@ -3,6 +3,7 @@ services:
     name: syncparty-relay
     runtime: node
     plan: free
+    numInstances: 1 # Room/playback/rate-limit state is process-local; keep one relay instance.
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /

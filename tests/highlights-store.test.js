@@ -198,6 +198,64 @@ function makeHighlight(requestId='hl_123456789abc') {
   const pairOnly = await store.createHighlight('user-a', { ...threePersonInput, relationId:'rel-a-b' });
   assert.deepStrictEqual(pairOnly.highlight.data.messages.map(message=>message.authorAccountId).sort(), ['user-a','user-b'],
     'Our Story contains only messages from its two relationship members');
+
+  // Shared management uses a normal capture-time Our Story Highlight.
+  const explicitSharedInput = makeHighlight('hl_shared_management_123');
+  const explicitShared = await store.createHighlight('user-a',{...explicitSharedInput,relationId:'rel-a-b'});
+  assert.equal(explicitShared.highlight.scope,'shared','explicit Our Story destination is stored in shared scope');
+
+  // Both relationship members may edit shared presentation metadata, but the
+  // captured messages, authorship and timestamps remain immutable.
+  const originalMessages = JSON.stringify(explicitShared.highlight.data.messages);
+  const editedByPartner = await store.editHighlight('user-b',explicitShared.highlight.id,{
+    title:'The moment we laughed',note:'Still makes us laugh.',expectedUpdatedAt:explicitShared.highlight.updatedAt
+  });
+  assert.equal(editedByPartner.highlight.data.title,'The moment we laughed','partner can edit shared title');
+  assert.equal(editedByPartner.highlight.data.note,'Still makes us laugh.','partner can edit shared note');
+  assert.equal(JSON.stringify(editedByPartner.highlight.data.messages),originalMessages,'editing presentation never rewrites captured chat');
+  const outsiderEdit = await store.editHighlight('user-c',explicitShared.highlight.id,{title:'Intrusion'});
+  assert.equal(outsiderEdit.status,404,'non-member cannot edit shared Highlight');
+  const outsiderHide = await store.hideSharedHighlight('user-c',explicitShared.highlight.id);
+  assert.equal(outsiderHide.status,404,'non-member cannot hide shared Highlight');
+  const outsiderRemoval = await store.requestSharedHighlightRemoval('user-c',explicitShared.highlight.id);
+  assert.equal(outsiderRemoval.status,404,'non-member cannot request shared Highlight removal');
+  const outsiderDirectDelete = await store.removeHighlight('user-c',explicitShared.highlight.id);
+  assert.equal(outsiderDirectDelete.removed,false,'legacy direct-delete endpoint does not disclose a shared record to non-members');
+  const staleEdit = await store.editHighlight('user-a',explicitShared.highlight.id,{title:'Stale edit',expectedUpdatedAt:explicitShared.highlight.updatedAt});
+  assert.equal(staleEdit.status,409,'stale edit is rejected by optimistic concurrency');
+
+  // Hiding is per-member and reversible; it does not remove the shared row.
+  await store.hideSharedHighlight('user-a',explicitShared.highlight.id);
+  assert.equal((await store.listHighlights('user-a','shared')).some(row=>row.id===explicitShared.highlight.id),false,'hiding removes only this member shared card');
+  assert.equal((await store.listHighlights('user-a','shared',{includeHidden:true})).some(row=>row.id===explicitShared.highlight.id&&row.hiddenForUser===true),true,'hidden list mode exposes only the current member hidden marker for restoration');
+  assert.equal((await store.listHighlights('user-b','shared')).some(row=>row.id===explicitShared.highlight.id),true,'partner still sees the shared memory');
+  await store.unhideSharedHighlight('user-a',explicitShared.highlight.id);
+  assert.equal((await store.listHighlights('user-a','shared')).some(row=>row.id===explicitShared.highlight.id),true,'member can restore a hidden memory');
+
+  // Shared deletion requires the other member's explicit approval.
+  await assert.rejects(() => store.removeHighlight('user-a',explicitShared.highlight.id), error => error.status === 409,
+    'creator cannot bypass mutual approval with the legacy direct-delete endpoint');
+  const removalRequest = await store.requestSharedHighlightRemoval('user-a',explicitShared.highlight.id);
+  assert.equal(removalRequest.request.status,'pending','requester creates a pending removal request');
+  const duplicateRemoval = await store.requestSharedHighlightRemoval('user-a',explicitShared.highlight.id);
+  assert.equal(duplicateRemoval.status,409,'a second pending removal request cannot overwrite the first');
+  const requesterCancel = await store.cancelSharedHighlightRemoval('user-a',explicitShared.highlight.id);
+  assert.equal(requesterCancel.cancelled,true,'requester can cancel their own pending removal request');
+  const partnerCancel = await store.cancelSharedHighlightRemoval('user-b',explicitShared.highlight.id);
+  assert.equal(partnerCancel.status,404,'the recipient cannot cancel the request on behalf of its requester');
+  const cancelledRetry = await store.requestSharedHighlightRemoval('user-a',explicitShared.highlight.id);
+  assert.equal(cancelledRetry.request.status,'pending','a cancelled request can be submitted again');
+  assert.equal((await store.listSharedHighlightRemovalRequests('user-b')).length,1,'partner can retrieve pending request');
+  const unauthorizedDecision = await store.respondSharedHighlightRemoval('user-a',explicitShared.highlight.id,'approve');
+  assert.equal(unauthorizedDecision.status,404,'requester cannot approve their own removal request');
+  const declined = await store.respondSharedHighlightRemoval('user-b',explicitShared.highlight.id,'decline');
+  assert.equal(declined.request.status,'declined','partner may decline shared removal');
+  assert.equal((await store.listHighlights('user-a','shared')).some(row=>row.id===explicitShared.highlight.id),true,'decline keeps shared memory visible');
+  await store.requestSharedHighlightRemoval('user-a',explicitShared.highlight.id);
+  const approved = await store.respondSharedHighlightRemoval('user-b',explicitShared.highlight.id,'approve');
+  assert.equal(approved.removed,true,'partner approval removes the shared memory');
+  assert.equal((await store.listHighlights('user-a','shared')).some(row=>row.id===explicitShared.highlight.id),false,'approved removal hides shared record from requester');
+  assert.equal((await store.listHighlights('user-b','shared')).some(row=>row.id===explicitShared.highlight.id),false,'approved removal hides shared record from partner');
   assert(!pairOnly.highlight.data.playbackEvents.some(event=>event.actorAccountId==='user-c'),
     'third-party playback actions are excluded from the pairwise Our Story');
   const automaticAgain = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
@@ -206,12 +264,15 @@ function makeHighlight(requestId='hl_123456789abc') {
   const wrongRelation = await store.createHighlight('user-a', { ...makeHighlight('hl_wrong_relation_123'), relationId:'rel-not-owned' });
   assert.strictEqual(wrongRelation.shared, false, 'unowned or inactive relation ID cannot create a shared copy');
   assert.strictEqual(wrongRelation.sharedReason, 'captured-relation-inactive', 'inactive captured relation is explicitly distinguished from a transient unconfirmed share');
-  const deleted=await store.removeHighlight('user-a',shared.highlight.id);
-  assert.strictEqual(deleted.removed,true);
+  const firstRemoval=await store.requestSharedHighlightRemoval('user-a',shared.highlight.id);
+  assert.strictEqual(firstRemoval.request.status,'pending','shared deletion begins as a partner approval request');
+  const deleted=await store.respondSharedHighlightRemoval('user-b',shared.highlight.id,'approve');
+  assert.strictEqual(deleted.removed,true,'partner approval soft-deletes the shared Highlight');
   assert.strictEqual((await store.listHighlights('user-b','shared')).length,3,'deleting the first shared Highlight leaves the other pairwise Story Highlights intact');
   const automaticSharedRow = (await store.listHighlights('user-a','shared')).find(row => row.requestId === automaticInput.requestId);
   assert(automaticSharedRow, 'automatic Our Story Highlight remains independently addressable');
-  await store.removeHighlight('user-a', automaticSharedRow.id);
+  await store.requestSharedHighlightRemoval('user-a',automaticSharedRow.id);
+  await store.respondSharedHighlightRemoval('user-b',automaticSharedRow.id,'approve');
   assert.strictEqual((await store.listHighlights('user-b','shared')).length,2,'deleting the first two shared Highlights leaves the legacy and three-person Story Highlights');
   const afterDeleteRetry = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
   assert.strictEqual(afterDeleteRetry.shared, false, 'a deleted shared copy is not silently resurrected by a duplicate capture retry');

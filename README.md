@@ -38,3 +38,28 @@ The previous file-backed store is no longer used. This package does not automati
 The Scrapbook uses a conservative local classifier first, then optionally asks the SyncParty server to resolve plausible movie/series/anime identities through TMDB. Store the TMDB API v4 bearer token only on Render as `TMDB_API_TOKEN`; never put it in the extension. The resolver is cached in server memory and falls back safely if TMDB is unavailable.
 
 The TMDB developer API is free for non-commercial use with required attribution; commercial use requires contacting TMDB for licensing. The application attribution is shown in the Scrapbook Account/Credits area.
+
+
+### Highlights consent and shared management
+
+Message inclusion and remembered room-start approval are independent relay
+preferences. A room-wide unanimous vote approves only that capture; the relay
+persists a future room-start preference only for participants who already had it
+or explicitly checked the optional remember choice. The room-start consent protocol
+is versioned: clients from older extension builds cannot positively approve a new
+room-start round, so all room members must update SyncParty before starting a live
+Highlight together. This prevents legacy auto-saved preferences from being treated
+as explicit long-term opt-ins. Shared Highlight metadata
+may be edited by either member of its relationship. Per-member hiding and mutual
+removal requests use the additive shared-management migration described below.
+
+### Shared Highlights ownership
+
+Shared Highlight records retain their original creator for provenance, but shared
+metadata edits are authorized for either member of the recorded relationship.
+Each member may hide a shared card from their own Story. Removing the shared record
+requires a request from one member and approval by the other; approval and soft
+delete are committed atomically by `sp_approve_shared_highlight_removal`. Personal
+Highlight deletion remains owner-only. Apply
+`scripts/scrapbook-highlights-shared-management-migration.sql` before enabling these
+server routes in a deployment.

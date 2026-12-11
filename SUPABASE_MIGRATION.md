@@ -32,3 +32,14 @@ Keep the existing environment variables, including:
 No new Supabase project or separate database is required.
 
 The server continues using the existing `/api/auth/*` and `/api/scrapbook/*` endpoints.
+
+
+### Shared Highlight management (new additive migration)
+
+For the shared Our Story Highlight ownership workflow, apply
+`scripts/scrapbook-highlights-shared-management-migration.sql` after the existing
+Highlights table migration. It adds per-member hide state, partner removal
+requests, and an atomic approval function. It does not rewrite existing
+Highlight rows or captured message/playback data. Keep the tables service-role
+only with RLS enabled; do not grant direct client access. The migration has not
+been applied to production by this source change.
