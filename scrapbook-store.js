@@ -1112,6 +1112,22 @@ async function createHighlight(userId, input) {
       throw Object.assign(new Error("Our Story Highlights can only include messages from its two members who opted in."), { status:403 });
     }
   }
+  if (targetScope === "shared" && input?.legacyShareRecovery === true && (!row || row?.deleted_at)) {
+    // Old manual-share releases stored the shared twin under a deterministic
+    // synthetic request ID while the original request ID may have no row (one
+    // member) or only a soft-deleted personal row (the other member). Check
+    // this only for a previously-attempted legacy retry, never for a fresh
+    // capture. The indexed lookup is read-only and returns the existing twin.
+    const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
+      .update(`${ownerId}|${record.requestId}|${targetRelationId}`).digest("hex").slice(0, 48);
+    const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
+      .eq("user_id", ownerId).eq("request_id", legacySharedRequestId).maybeSingle());
+    if (legacySharedRow && !legacySharedRow.deleted_at &&
+        legacySharedRow.scope === "shared" && String(legacySharedRow.relation_id) === targetRelationId) {
+      const view = highlightRowView(legacySharedRow);
+      return { highlight:view, duplicate:true, shared:true, sharedHighlight:view, sharedReason:null };
+    }
+  }
   if (row?.deleted_at) {
     const deletedView = highlightRowView(row);
     return { highlight:deletedView, duplicate:true, shared:false,

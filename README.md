@@ -53,6 +53,17 @@ as explicit long-term opt-ins. Shared Highlight metadata
 may be edited by either member of its relationship. Per-member hiding and mutual
 removal requests use the additive shared-management migration described below.
 
+### Legacy Highlight retry recovery
+
+The extension repairs old queued capture ranges locally before retrying their
+existing idempotent save request. The relay keeps the same strict proof/range
+validation. For a previously-attempted retry only, if the original request row
+is absent or soft-deleted, the relay performs one indexed lookup for the old
+`hl_share_*` twin and returns it when it belongs to the same owner and active
+relationship. This path is read-only and avoids duplicate shared rows; fresh
+Highlight saves do not perform this additional lookup. No schema migration is
+required for this recovery.
+
 ### Shared Highlights ownership
 
 Shared Highlight records retain their original creator for provenance, but shared
