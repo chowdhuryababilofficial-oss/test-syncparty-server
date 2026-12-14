@@ -5,7 +5,7 @@ const { createRoomGuard, getClientIp, isValidRoomCode, roomAdmission } = require
 const { normalizeEmail, createEmailUser, authenticateEmail, getUserById, getGoogleUser, createGoogleUser, updateGoogleUser, createSession, resolveSession, revokeSession, publicUser, setPartyIdentity, getAccountPreferences, setQuickReactions, markNotificationsRead } = require("./auth-store");
 const scrapbook = require("./scrapbook-store");
 const { signHighlightMessage, signHighlightInteraction, signHighlightRoomStartProof } = require("./highlight-proof");
-const { createHighlightConsentCoordinator } = require("./highlight-consent");
+const { createHighlightConsentCoordinator, supportsHighlightConsentVote } = require("./highlight-consent");
 const { resolveRoomAccount } = require("./room-auth");
 
 // Scrapbook maintenance (purge of removed memories past their 30-day restore
@@ -1222,7 +1222,8 @@ wss.on("connection", (ws, req) => {
       s.pageUrl = normalizeUrl(m.pageUrl);
       s.profile = sanitizeProfile(m.profile, s.authenticatedAccountId);
       s.highlightConsent = m.highlightConsent === true;
-      s.highlightStartConsentVersion = Number(m.highlightStartConsentVersion) || 0;
+      const roomConsentVersion = Number(m.highlightStartConsentVersion);
+      s.highlightStartConsentVersion = Number.isFinite(roomConsentVersion) ? roomConsentVersion : 0;
       s.highlightStartConsent = s.highlightStartConsentVersion >= 2 && m.highlightStartConsent === true;
       s.syncProtocol = Number(m.syncProtocol) || 1;
       s.seekReadyProtocol = Number(m.seekReadyProtocol) || 0;
@@ -1333,7 +1334,7 @@ wss.on("connection", (ws, req) => {
         // A single positive vote is provisional. Remembered permission is
         // written by the approving client only when it explicitly checked
         // "remember my approval"; a cancelled round writes nothing.
-        if (p.accepted === true && (s.highlightStartConsentVersion < 2 || Number(p.consentProtocolVersion) < 2)) {
+        if (p.accepted === true && !supportsHighlightConsentVote(s,p)) {
           // Legacy clients could auto-vote from a preference that earlier
           // releases saved without an explicit "remember" choice. Require the
           // versioned consent flow before accepting any positive vote.

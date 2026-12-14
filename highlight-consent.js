@@ -5,6 +5,14 @@ const MAX_PARTICIPANTS = 64;
 const IDEMPOTENCY_TTL_MS = 120000;
 const ACTIVE_CAPTURE_TTL_MS = 6 * 60 * 1000;
 
+
+function supportsHighlightConsentVote(session, payload) {
+  const sessionVersion = Number(session?.highlightStartConsentVersion);
+  const packetVersion = Number(payload?.consentProtocolVersion);
+  return Number.isFinite(sessionVersion) && sessionVersion >= 2 &&
+    Number.isFinite(packetVersion) && packetVersion >= 2;
+}
+
 function cleanText(value, max = 120) {
   return String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]/g, '').slice(0, max);
 }
@@ -282,8 +290,10 @@ function createHighlightConsentCoordinator({
       cancel(key, 'declined', round.requestId);
       return { ok: true, cancelled: true };
     }
-    if (remember === true) round.remembered.add(id);
+    // An affirmative vote is immutable for this request. A duplicate/replayed
+    // packet cannot silently upgrade a one-time vote into remembered consent.
     if (round.votes.get(id) === true) return { ok: true, duplicate: true, pending: true };
+    if (remember === true) round.remembered.add(id);
     round.votes.set(id, true);
     if ([...round.votes.values()].every(Boolean)) {
       const approved = approve(key, round);
@@ -332,4 +342,4 @@ function createHighlightConsentCoordinator({
   return { request, vote, updateConsent, membershipChanged, finish, getPending, getActive };
 }
 
-module.exports = { createHighlightConsentCoordinator, DEFAULT_TTL_MS, ACTIVE_CAPTURE_TTL_MS };
+module.exports = { createHighlightConsentCoordinator, supportsHighlightConsentVote, DEFAULT_TTL_MS, ACTIVE_CAPTURE_TTL_MS };

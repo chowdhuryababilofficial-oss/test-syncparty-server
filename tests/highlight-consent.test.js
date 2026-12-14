@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { createHighlightConsentCoordinator } = require('../highlight-consent');
+const { createHighlightConsentCoordinator, supportsHighlightConsentVote } = require('../highlight-consent');
 
 const participants = [
   { id:'client-a', name:'Alex', rememberedStartConsent:false },
@@ -16,6 +16,18 @@ const coordinator = createHighlightConsentCoordinator({
   onApproved:(room,ids,details) => { approved.push({room,ids:[...ids],remembered:[...(details?.rememberedParticipantIds||[])]}); return true; }
 });
 const media = { mediaId:'episode-1', title:'Example Show S1E2', positionSeconds:121.25 };
+
+// Strict wire-protocol checks: absent versions must not pass via NaN < 2.
+assert.equal(supportsHighlightConsentVote({highlightStartConsentVersion:2},{consentProtocolVersion:2}),true,
+  'a current client handshake and affirmative vote use consent protocol v2');
+assert.equal(supportsHighlightConsentVote({highlightStartConsentVersion:0},{consentProtocolVersion:2}),false,
+  'a legacy room handshake cannot submit v2 consent');
+assert.equal(supportsHighlightConsentVote({highlightStartConsentVersion:2},{}),false,
+  'a missing vote version is rejected instead of passing a NaN comparison');
+assert.equal(supportsHighlightConsentVote({highlightStartConsentVersion:2},{consentProtocolVersion:NaN}),false,
+  'a non-finite vote protocol version is rejected');
+assert.equal(supportsHighlightConsentVote({highlightStartConsentVersion:1},{consentProtocolVersion:1}),false,
+  'legacy protocol v1 cannot make a positive vote in the explicit v2 consent flow');
 
 // The first initiator cannot start by themselves. The relay creates a round for
 // every live room participant and waits for all explicit votes.
@@ -33,6 +45,8 @@ assert.equal(approved.length,0);
 
 // Each participant must agree. Two approvals are insufficient.
 assert.equal(coordinator.vote('ROOM01','client-a','hl_consent_test_01',true).pending,true);
+assert.equal(coordinator.vote('ROOM01','client-a','hl_consent_test_01',true,true).duplicate,true,
+  'a duplicate vote cannot upgrade the original one-time approval into remembered consent');
 assert.equal(coordinator.vote('ROOM01','client-b','hl_consent_test_01',true).pending,true);
 assert.equal(approved.length,0,'two of three participants cannot start the Highlight');
 assert.equal(events.at(-1).payload.acceptedCount,2);
