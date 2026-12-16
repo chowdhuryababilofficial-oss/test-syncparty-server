@@ -28,30 +28,43 @@ function makeInput(requestId, extra = {}) {
   fake.reset();
   fake.tables.relations.push({id:'rel-a-b',user1_id:'user-a',user2_id:'user-b',created_at:Date.now(),accepted_at:Date.now(),archived_at:null,ended_at:null});
 
-  // Client relationship lookup timed out, but the authenticated server can
-  // still resolve the one active relationship. The stored row must reference
-  // that relationship, not merely carry scope='shared' with a NULL relation.
+  // Historical capture has no signed room roster. An active relationship or
+  // unavailable client lookup must not infer that the partner joined the
+  // original room; it remains personal until the owner explicitly shares it.
   const input = makeInput('hl_missing_relation_hint_123',{storyLookupStatus:'unavailable'});
+  // Both accounts are evidenced in the original capture; the second member
+  // participates through a signed message but is not required to be chatty.
+  const partnerMessage = {
+    ...input.messages[0], messageId:'message-partner-'+input.requestId,
+    authorId:'member-b', authorAccountId:'user-b', name:'Blake',
+    authorName:'Blake', text:'I am watching too.'
+  };
+  partnerMessage.highlightProof = require('../highlight-proof').signHighlightMessage(partnerMessage);
+  input.messages.push(partnerMessage);
   const saved = await store.createHighlight('user-a',input);
-  assert.strictEqual(saved.shared,true);
-  assert.strictEqual(saved.highlight.scope,'shared');
-  assert.strictEqual(saved.highlight.relationId,'rel-a-b');
-  assert.strictEqual((await store.listHighlights('user-a','personal')).some(x=>x.requestId===input.requestId),false);
+  assert.strictEqual(saved.shared,false);
+  assert.strictEqual(saved.highlight.scope,'personal');
+  assert.strictEqual(saved.highlight.relationId,null);
+  assert.strictEqual((await store.listHighlights('user-b','shared')).some(x=>x.requestId===input.requestId),false);
+  const missingConfirmation = await store.shareHighlight('user-a',saved.highlight.id);
+  assert.strictEqual(missingConfirmation.status,428,'historical sharing requires deliberate user confirmation');
+  const explicitlyShared = await store.shareHighlight('user-a',saved.highlight.id,{confirmed:true});
+  assert.strictEqual(explicitlyShared.ok,true);
+  assert.strictEqual(explicitlyShared.highlight.scope,'shared');
+  assert.strictEqual(explicitlyShared.highlight.relationId,'rel-a-b');
   const partnerRows = await store.listHighlights('user-b','shared');
   assert.strictEqual(partnerRows.filter(x=>x.requestId===input.requestId).length,1,
-    'partner reads exactly the same single shared Highlight after refresh');
-  assert.strictEqual((await store.createHighlight('user-a',input)).duplicate,true,'retry remains idempotent');
+    'partner reads the one explicitly shared Highlight after refresh');
 
-  // A first attempt from an older/uncertain client may already have landed in
-  // personal scope. A later retry with an uncertain lookup must promote that
-  // same row to the active relationship, not write a NULL relation_id.
+  // A retry cannot silently promote a previously personal historical capture
+  // simply because a current relationship lookup becomes available.
   const retryable = makeInput('hl_personal_then_shared_retry_123');
   const firstPersonal = await store.createHighlight('user-a',retryable);
   assert.strictEqual(firstPersonal.highlight.scope,'personal');
-  const promoted = await store.createHighlight('user-a',{...retryable,storyLookupStatus:'unavailable'});
-  assert.strictEqual(promoted.highlight.scope,'shared');
-  assert.strictEqual(promoted.highlight.relationId,'rel-a-b');
-  assert.strictEqual((await store.listHighlights('user-b','shared')).filter(x=>x.requestId===retryable.requestId).length,1);
+  const retried = await store.createHighlight('user-a',{...retryable,storyLookupStatus:'unavailable'});
+  assert.strictEqual(retried.highlight.scope,'personal');
+  assert.strictEqual(retried.highlight.relationId,null);
+  assert.strictEqual((await store.listHighlights('user-b','shared')).some(x=>x.requestId===retryable.requestId),false);
 
   // A stale non-empty relationship ID must NOT be silently redirected to the
   // current relationship; it remains private rather than leaking into a new Story.
@@ -60,5 +73,5 @@ function makeInput(requestId, extra = {}) {
   assert.strictEqual(staleSaved.highlight.scope,'personal');
   assert.strictEqual(staleSaved.highlight.relationId,null);
   assert.strictEqual((await store.listHighlights('user-b','shared')).some(x=>x.requestId===stale.requestId),false);
-  console.log('Our Story shared-highlight fallback tests: PASS (server-side active relation resolution, partner visibility, single canonical row, retry idempotency, stale-relation privacy)');
+  console.log('Our Story historical Highlight privacy tests: PASS (historical captures stay personal, explicit confirmed sharing, retries cannot infer partner presence, stale-relation privacy)');
 })().catch(error=>{console.error(error);process.exitCode=1;});

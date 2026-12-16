@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const { getSupabaseAdmin } = require("./supabase");
 const { publicUser } = require("./auth-store");
-const { verifyHighlightMessage, verifyHighlightInteraction } = require("./highlight-proof");
+const { verifyHighlightMessage, verifyHighlightInteraction, verifyHighlightRoomStartProof, getRoomApprovalProofHistory } = require("./highlight-proof");
 
 function id(prefix = "id") {
   return `${prefix}_${crypto.randomBytes(9).toString("hex")}`;
@@ -904,8 +904,9 @@ function normalizeHighlightRecord(input) {
       actorAccountId,name:actorName || "A viewer",avatar:actorAvatar,
       highlightConsent:event?.highlightConsent === true,sentAt
     };
-    const relayProofValid = !eventId.startsWith("playback_") ||
-      (event?.highlightConsent === true && verifyHighlightInteraction(playbackProofInput,event?.highlightInteractionProof));
+    const participantVerified = event?.highlightConsent === true &&
+      verifyHighlightInteraction(playbackProofInput,event?.highlightInteractionProof);
+    const relayProofValid = !eventId.startsWith("playback_") || participantVerified;
     if (!type || !segment || positionSeconds == null || sentAt <= 0 || positionSeconds < segment.startSeconds - 3 || positionSeconds > segment.endSeconds + 3 || !relayProofValid) {
       throw Object.assign(new Error(`Playback state event ${index + 1} is invalid or outside its saved segment.`), { status: 400 });
     }
@@ -914,7 +915,10 @@ function normalizeHighlightRecord(input) {
       actorId:actorId || null,
       actorAccountId,
       actorName,
-      actorAvatar
+      actorAvatar,
+      // A legacy/unprefixed event may still be rendered for compatibility,
+      // but it is not participant evidence unless its relay signature verifies.
+      participantVerified
     };
   }).sort((a, b) => a.sentAt - b.sentAt);
   const interactionInput = Array.isArray(input.interactionEvents) ? input.interactionEvents : [];
@@ -982,19 +986,112 @@ function normalizeHighlightRecord(input) {
       metadataProvider: highlightText(mediaIn.metadataProvider, 40).toLowerCase() || null,
       metadataId: highlightText(mediaIn.metadataId, 80) || null,
       metadataYear: Number(mediaIn.metadataYear) > 0 ? Math.round(Number(mediaIn.metadataYear)) : null,
+      metadataIdentityVerified: mediaIn.metadataIdentityVerified === true,
+      episodeMetadataProvider: highlightText(mediaIn.episodeMetadataProvider,40).toLowerCase() || null,
+      episodeMetadataId: highlightText(mediaIn.episodeMetadataId,80) || null,
+      episodeNumberingSystem: highlightText(mediaIn.episodeNumberingSystem,40).toLowerCase() || null,
+      absoluteEpisodeNumber: Number.isInteger(Number(mediaIn.absoluteEpisodeNumber)) && Number(mediaIn.absoluteEpisodeNumber)>0 ? Number(mediaIn.absoluteEpisodeNumber) : null,
+      mediaPositionSec: Number.isFinite(Number(mediaIn.mediaPositionSec)) && Number(mediaIn.mediaPositionSec)>=0 ? Math.round(Number(mediaIn.mediaPositionSec)) : null,
+      mediaDurationSec: Number.isFinite(Number(mediaIn.mediaDurationSec)) && Number(mediaIn.mediaDurationSec)>0 ? Math.round(Number(mediaIn.mediaDurationSec)) : null,
       seriesTitle: highlightText(mediaIn.seriesTitle, 240) || null,
       titleCandidates: (Array.isArray(mediaIn.titleCandidates) ? mediaIn.titleCandidates : []).map(v => highlightText(v, 240)).filter(Boolean).slice(0, 8),
       typeHints: (Array.isArray(mediaIn.typeHints) ? mediaIn.typeHints : []).map(v => highlightText(v, 40)).filter(Boolean).slice(0, 12),
       pathname: highlightText(mediaIn.pathname, 500) || null,
       artwork: isTmdbUrl(mediaIn.artwork) ? String(mediaIn.artwork).slice(0, 1000) : null,
       backdrop: isTmdbUrl(mediaIn.backdrop) ? String(mediaIn.backdrop).slice(0, 1000) : null,
+      artworkCandidates: [...new Set((Array.isArray(mediaIn.artworkCandidates) ? mediaIn.artworkCandidates : []).filter(isTmdbUrl).map(v=>String(v).slice(0,1000)))].slice(0,10),
       sourceUrl
     },
     segments, messages, playbackEvents, interactionEvents, createdAt,
     createdBy: highlightText(input.createdBy, 128) || null,
     createdByName: highlightText(input.createdByName, 24) || null,
+    highlightRoom: captureRoom,
     captureMode: input.captureMode === "ongoing" ? "ongoing" : "historical"
   };
+}
+
+// Live capture consent is a relay-issued attestation, not a client assertion.
+// Every start/resume round must bind the same capture, media, room and owner.
+// A changed account behind an existing client ID invalidates the capture.
+function verifyLiveHighlightConsent(ownerId, input, record) {
+  if (record.captureMode !== "ongoing") return null;
+  const denied = message => { throw Object.assign(new Error(message), { status:403 }); };
+  if (Number(input?.roomConsentVersion) !== 1 || typeof input?.roomConsentProof !== "string") {
+    denied("A live Highlight requires unanimous relay-verified room approval.");
+  }
+  if (input?.createdByAccountId != null && String(input.createdByAccountId) !== String(ownerId)) {
+    denied("The live Highlight creator does not match the authenticated account.");
+  }
+  const requestId = typeof input?.roomConsentRequestId === "string" ? input.roomConsentRequestId.trim() : "";
+  if (!requestId || requestId.length > 100) {
+    denied("The live Highlight is missing its current room-consent request ID.");
+  }
+  const approvals = Array.isArray(input.roomConsentApprovals) && input.roomConsentApprovals.length
+    ? input.roomConsentApprovals : [input.roomConsentProof];
+  if (approvals.length > 32 || approvals.some(value => typeof value !== "string" || !value.startsWith("v1."))) {
+    denied("The live Highlight has invalid room approval history.");
+  }
+  // The top-level proof must be the newest resume/start approval, not merely
+  // any older valid token retained in the history array.
+  if (approvals[approvals.length - 1] !== input.roomConsentProof) {
+    denied("The latest live Highlight approval is missing from its approval history.");
+  }
+  // Do not trust the client to tell us how many start/resume rounds occurred.
+  // Match the submitted sequence against the relay's own ordered proof hashes.
+  // If the relay restarted or the sequence was truncated, fail closed.
+  const registeredHistory = getRoomApprovalProofHistory(record.highlightRoom, record.requestId, ownerId);
+  const submittedHashes = approvals.map(token => crypto.createHash("sha256").update(token).digest("hex"));
+  if (!registeredHistory || registeredHistory.length !== submittedHashes.length ||
+      registeredHistory.some((digest,index) => digest !== submittedHashes[index])) {
+    denied("The live Highlight approval history is incomplete or does not match the relay's record.");
+  }
+  const verified = [];
+  const clientAccounts = new Map();
+  for (const token of approvals) {
+    const proof = verifyHighlightRoomStartProof(token);
+    if (!proof || proof.captureRequestId !== record.requestId ||
+        proof.room !== record.highlightRoom || proof.mediaId !== record.media.mediaId ||
+        String(proof.initiatorAccountId || "") !== String(ownerId) ||
+        !proof.initiatorClientId || !proof.participantSnapshot.some(item =>
+          item.clientId === proof.initiatorClientId && String(item.accountId || "") === String(ownerId))) {
+      denied("A live Highlight contains an invalid or mismatched unanimous room approval.");
+    }
+    if (token === input.roomConsentProof && requestId !== proof.consentRequestId) {
+      denied("The latest live Highlight approval does not match its consent request.");
+    }
+    for (const participant of proof.participantSnapshot) {
+      const account = participant.accountId == null ? null : String(participant.accountId);
+      if (clientAccounts.has(participant.clientId) && clientAccounts.get(participant.clientId) !== account) {
+        denied("A room participant changed accounts during the live Highlight.");
+      }
+      clientAccounts.set(participant.clientId, account);
+    }
+    verified.push(proof);
+  }
+  const latest = verifyHighlightRoomStartProof(input.roomConsentProof);
+  return { proofs:verified, latest, clientAccounts };
+}
+
+function filterHighlightDataForApprovedParticipants(data, clientAccounts) {
+  const allowed = (clientId, accountId) => {
+    const id = String(clientId || "");
+    if (!id || !clientAccounts.has(id)) return false;
+    const approvedAccount = clientAccounts.get(id);
+    return String(accountId || "") === String(approvedAccount || "");
+  };
+  const filtered = { ...(data || {}) };
+  filtered.messages = (Array.isArray(filtered.messages) ? filtered.messages : [])
+    .filter(message => allowed(message.authorId, message.authorAccountId));
+  const messageIds = new Set(filtered.messages.map(message => String(message.messageId)));
+  filtered.messages = filtered.messages.map(message => ({
+    ...message,
+    replyTo:message.replyTo?.id && messageIds.has(String(message.replyTo.id)) ? message.replyTo : null
+  }));
+  filtered.playbackEvents = (Array.isArray(filtered.playbackEvents) ? filtered.playbackEvents : [])
+    .filter(event => allowed(event.actorId, event.actorAccountId));
+  filtered.interactionEvents = (Array.isArray(filtered.interactionEvents) ? filtered.interactionEvents : [])
+    .filter(event => allowed(event.actorId, event.actorAccountId));
+  return filtered;
 }
 function highlightRowView(row) {
   return {
@@ -1037,17 +1134,25 @@ async function resolveHighlightArtwork(record) {
       metadataId: media.metadataId || ""
     };
     const resolved = await require("./metadata-resolver").resolve({ meta, provisional });
-    if (resolved?.eligible && String(resolved.metadataProvider || "").toLowerCase() === "tmdb" && /^[1-9]\d*$/.test(String(resolved.metadataId || ""))) {
+    if (resolved?.eligible && resolved.metadataIdentityVerified === true &&
+        String(resolved.metadataProvider || "").toLowerCase() === "tmdb" && /^[1-9]\d*$/.test(String(resolved.metadataId || ""))) {
       media.metadataProvider = "tmdb";
       media.metadataId = String(resolved.metadataId);
+      media.metadataIdentityVerified = true;
       media.metadataYear = Number(resolved.metadataYear) > 0 ? Number(resolved.metadataYear) : media.metadataYear;
       media.contentType = ["movie", "series", "anime"].includes(resolved.contentType) ? resolved.contentType : media.contentType;
       media.title = highlightText(resolved.title || media.title, 240) || media.title;
       media.canonicalTitle = highlightText(resolved.canonicalTitle || resolved.title || media.canonicalTitle, 240) || media.title;
-      media.artwork = isTmdbUrl(resolved.artwork) ? resolved.artwork : previousArtwork;
-      media.backdrop = isTmdbUrl(resolved.backdrop) ? resolved.backdrop : previousBackdrop;
+      const candidates = [...(Array.isArray(resolved.artworkCandidates) ? resolved.artworkCandidates : []),
+        resolved.artwork, resolved.backdrop, previousArtwork, previousBackdrop]
+        .filter(isTmdbUrl).map(value=>String(value).slice(0,1000));
+      media.artworkCandidates = [...new Set(candidates)].slice(0,10);
+      media.artwork = media.artworkCandidates.find(url=>/\/w(?:185|342|500|780)\//i.test(url)) || media.artworkCandidates[0] || null;
+      media.backdrop = isTmdbUrl(resolved.backdrop) ? resolved.backdrop : (media.artworkCandidates.find(url=>/\/w1280\//i.test(url)) || previousBackdrop);
       if (resolved.episodeMetadataProvider) media.episodeMetadataProvider = String(resolved.episodeMetadataProvider).slice(0,40);
       if (resolved.episodeMetadataId) media.episodeMetadataId = String(resolved.episodeMetadataId).slice(0,80);
+      if (resolved.episodeNumberingSystem) media.episodeNumberingSystem = String(resolved.episodeNumberingSystem).slice(0,40);
+      if (resolved.absoluteEpisodeNumber) media.absoluteEpisodeNumber = Number(resolved.absoluteEpisodeNumber);
     }
   } catch (error) {
     // Artwork resolution is best-effort and must never prevent the Highlight
@@ -1075,98 +1180,151 @@ function filterHighlightDataForRelation(data, relation) {
 }
 async function createHighlight(userId, input) {
   const record = normalizeHighlightRecord(input);
-  await resolveHighlightArtwork(record);
-  const sb = getSupabaseAdmin();
   const ownerId = String(userId);
+  const sb = getSupabaseAdmin();
+  const existing = await q(sb.from("scrapbook_highlights").select("*").eq("user_id", ownerId).eq("request_id", record.requestId).maybeSingle());
+  // A previously committed, server-verified row is already the authoritative
+  // idempotency result. Return it unchanged on late retries (including after a
+  // relay restart has aged out the in-memory proof registry); never re-route it.
+  if (record.captureMode === "ongoing" && existing && !existing.deleted_at &&
+      existing.data?.roomConsentVerified === true &&
+      String(existing.data?.requestId || "") === record.requestId &&
+      String(existing.data?.media?.mediaId || "") === record.media.mediaId) {
+    const view = highlightRowView(existing);
+    return { highlight:view, duplicate:true, shared:existing.scope === "shared",
+      sharedHighlight:existing.scope === "shared" ? view : null, sharedReason:null };
+  }
+  // A live Highlight cannot be persisted at all without a valid relay-issued
+  // unanimous start/resume proof. Historical chat selections remain personal
+  // by default; relationship state alone is never evidence of co-presence.
+  const consent = verifyLiveHighlightConsent(ownerId, input, record);
+  if (consent) {
+    Object.assign(record, {
+      roomConsentVersion:1,
+      roomConsentRequestId:consent.latest.consentRequestId,
+      roomConsentVerified:true
+    });
+    // Only activity produced by clients included in a signed approval round
+    // can be stored. This also blocks late joiners and account-switched IDs.
+    Object.assign(record, filterHighlightDataForApprovedParticipants(record, consent.clientAccounts));
+  }
+  await resolveHighlightArtwork(record);
   const requestedRelationId = highlightText(input?.relationId, 128);
-  let existing = await q(sb.from("scrapbook_highlights").select("*").eq("user_id", ownerId).eq("request_id", record.requestId).maybeSingle());
   let row = existing;
   let duplicate = !!existing;
 
-  // A Highlight captured for an active Our Story is stored ONCE in shared
-  // scope. It must not first create a personal row and then copy itself.
-  // The client relationId is a useful capture-time snapshot, not the source
-  // of truth for whether this account currently has an Our Story. Resolve the
-  // active relationship on the server for every new Highlight. If the client
-  // supplied an ID, require an exact match (a stale ID must never move a
-  // capture into a different/new relationship); if it supplied no ID because
-  // its lookup raced or failed, the server's single active relationship is
-  // authoritative. This prevents an intended Our Story capture from silently
-  // becoming PERSONAL and invisible to the partner after a refresh.
-  let activeRelation = null;
+  // Relationship context is considered only for an ongoing capture with a
+  // valid relay proof. A historical selection has no signed room roster, so
+  // it is private until its owner explicitly chooses Share to Our Story.
   const relationLookupWasUncertain = input?.storyLookupStatus === "unavailable" || input?.storyLookupStatus === "unknown";
-  const candidateRelation = (requestedRelationId || relationLookupWasUncertain)
+  let activeRelation = null;
+  const candidateRelation = record.captureMode === "ongoing" && (requestedRelationId || relationLookupWasUncertain)
     ? await getActiveRelationRow(ownerId) : null;
   if (candidateRelation && isActiveRelationRow(candidateRelation) &&
       (!requestedRelationId || String(candidateRelation.id) === requestedRelationId)) {
     activeRelation = candidateRelation;
   }
-  const targetScope = activeRelation ? "shared" : "personal";
-  const targetRelationId = activeRelation ? String(activeRelation.id) : null;
-  if (activeRelation) {
-    // Our Story is a two-person memory space, even when the watch room has
-    // additional guests. A third participant's consent to private Highlights
-    // is not consent to place their messages/interactions in this pair's Story.
-    Object.assign(record, filterHighlightDataForRelation(record, activeRelation));
-    if (!record.messages.length) {
-      throw Object.assign(new Error("Our Story Highlights can only include messages from its two members who opted in."), { status:403 });
+  const partnerId = activeRelation
+    ? String(activeRelation.user1_id) === ownerId ? String(activeRelation.user2_id) : String(activeRelation.user1_id)
+    : null;
+  // The partner must be in every signed start/resume snapshot. Being in an
+  // unrelated Our Story, or joining only after capture began, is insufficient.
+  const partnerApprovedEveryRound = !!(consent && partnerId && consent.proofs.every(proof =>
+    proof.participantAccountIds.includes(partnerId)));
+  const canAutoShare = !!(record.captureMode === "ongoing" && activeRelation && partnerApprovedEveryRound);
+  let targetScope = canAutoShare ? "shared" : "personal";
+  let targetRelationId = canAutoShare ? String(activeRelation.id) : null;
+  let sharingFallbackReason = null;
+
+  if (consent) {
+    if (targetScope === "shared") {
+      const relationOnlyRecord = filterHighlightDataForRelation(record, activeRelation);
+      if (!relationOnlyRecord.messages.length) {
+        // Do not lose a valid, unanimously approved capture merely because
+        // the only eligible chat came from a room guest. Keep that content in
+        // the creator's Personal Highlights; it cannot become a shared copy.
+        targetScope = "personal";
+        targetRelationId = null;
+        sharingFallbackReason = "no-relationship-messages";
+      } else {
+        Object.assign(record, relationOnlyRecord);
+        // Internal server-derived marker used only to prevent a legacy/manual
+        // API call from moving a personal live capture into a partner's Story.
+        record.roomConsentEligibleRelationId = targetRelationId;
+      }
+    }
+    // Never expose the HMAC proof or third-party participant roster in saved
+    // Highlight payloads. Only the verified result is retained.
+    delete record.roomConsentProof;
+    delete record.roomConsentApprovals;
+  }
+
+  // Backward-compatible repair of a deterministic shared twin already made by
+  // an older release after an explicit Share action. This path only discovers
+  // and reuses an existing shared row; it never creates or infers a new share.
+  // It must run before the tombstone return so a retry can resolve a personal
+  // row that was already soft-deleted after its legacy shared twin was found.
+  if (input?.legacyShareRecovery === true && requestedRelationId) {
+    const legacyRelation = await getActiveRelationRow(ownerId);
+    if (legacyRelation && isActiveRelationRow(legacyRelation) && String(legacyRelation.id) === requestedRelationId) {
+      const legacyRequestId = "hl_share_" + crypto.createHash("sha256")
+        .update(`${ownerId}|${record.requestId}|${requestedRelationId}`).digest("hex").slice(0, 48);
+      const legacyRow = await q(sb.from("scrapbook_highlights").select("*")
+        .eq("user_id", ownerId).eq("request_id", legacyRequestId).maybeSingle());
+      if (legacyRow && !legacyRow.deleted_at && legacyRow.scope === "shared" && String(legacyRow.relation_id) === requestedRelationId) {
+        const safeData = filterHighlightDataForRelation(legacyRow.data, legacyRelation);
+        let safeRow = legacyRow;
+        if (JSON.stringify(safeData) !== JSON.stringify(legacyRow.data || {})) {
+          const { data:updatedSafeRow, error:safeError } = await sb.from("scrapbook_highlights").update({ data:safeData, updated_at:now() })
+            .eq("id", String(legacyRow.id)).eq("user_id", ownerId).select("*").single();
+          if (safeError) throw safeError;
+          safeRow = updatedSafeRow;
+        }
+        if (row && !row.deleted_at && row.scope === "personal") {
+          const { error:softDeleteError } = await sb.from("scrapbook_highlights").update({ deleted_at:now(), updated_at:now() })
+            .eq("id", String(row.id)).eq("user_id", ownerId);
+          if (softDeleteError) throw softDeleteError;
+        }
+        const view = highlightRowView(safeRow);
+        return { highlight:view, duplicate:true, shared:true, sharedHighlight:view, sharedReason:null };
+      }
     }
   }
-  if (targetScope === "shared" && input?.legacyShareRecovery === true && (!row || row?.deleted_at)) {
-    // Old manual-share releases stored the shared twin under a deterministic
-    // synthetic request ID while the original request ID may have no row (one
-    // member) or only a soft-deleted personal row (the other member). Check
-    // this only for a previously-attempted legacy retry, never for a fresh
-    // capture. The indexed lookup is read-only and returns the existing twin.
-    const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
-      .update(`${ownerId}|${record.requestId}|${targetRelationId}`).digest("hex").slice(0, 48);
-    const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
-      .eq("user_id", ownerId).eq("request_id", legacySharedRequestId).maybeSingle());
-    if (legacySharedRow && !legacySharedRow.deleted_at &&
-        legacySharedRow.scope === "shared" && String(legacySharedRow.relation_id) === targetRelationId) {
-      const view = highlightRowView(legacySharedRow);
-      return { highlight:view, duplicate:true, shared:true, sharedHighlight:view, sharedReason:null };
-    }
-  }
+
   if (row?.deleted_at) {
     const deletedView = highlightRowView(row);
     return { highlight:deletedView, duplicate:true, shared:false,
-      sharedHighlight:null, sharedReason:targetScope === "shared" ? "shared-copy-deleted" : "highlight-deleted" };
+      sharedHighlight:null,
+      sharedReason:row.scope === "shared" ? "shared-copy-deleted" : "highlight-deleted" };
   }
 
-  if (row && targetScope === "shared" && row.scope === "personal") {
-    // Older releases created a deterministic shared copy alongside this
-    // personal row. Reconcile that known legacy pair instead of creating a
-    // second shared card during an offline retry or manual upgrade.
-    const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
-      .update(`${ownerId}|${record.requestId}|${targetRelationId}`).digest("hex").slice(0, 48);
-    const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
-      .eq("user_id", ownerId).eq("request_id", legacySharedRequestId).maybeSingle());
-    if (legacySharedRow && !legacySharedRow.deleted_at &&
-        legacySharedRow.scope === "shared" && String(legacySharedRow.relation_id) === targetRelationId) {
-      const safeLegacyData = filterHighlightDataForRelation(legacySharedRow.data, activeRelation);
-      const { data:safeLegacyRow, error:safeError } = await sb.from("scrapbook_highlights")
-        .update({ data:safeLegacyData, updated_at:now() })
-        .eq("id", String(legacySharedRow.id)).eq("user_id", ownerId).select("*").single();
-      if (safeError) throw safeError;
-      const { error } = await sb.from("scrapbook_highlights")
-        .update({ deleted_at:now(), updated_at:now() })
-        .eq("id", String(row.id)).eq("user_id", ownerId);
-      if (error) throw error;
-      return { highlight:highlightRowView(safeLegacyRow), duplicate:true, shared:true,
-        sharedHighlight:highlightRowView(safeLegacyRow), sharedReason:null };
+  if (targetScope === "shared" && record.captureMode === "ongoing" && row?.scope === "personal") {
+    // Reconcile only an already-created legacy manual-share twin. Do not
+    // promote a personal record just because a relationship became active on
+    // a later retry; the destination chosen for a request is immutable.
+    if (input?.legacyShareRecovery === true) {
+      const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
+        .update(`${ownerId}|${record.requestId}|${targetRelationId}`).digest("hex").slice(0, 48);
+      const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
+        .eq("user_id", ownerId).eq("request_id", legacySharedRequestId).maybeSingle());
+      if (legacySharedRow && !legacySharedRow.deleted_at && legacySharedRow.scope === "shared" &&
+          String(legacySharedRow.relation_id) === targetRelationId) {
+        const safeLegacyData = filterHighlightDataForRelation(legacySharedRow.data, activeRelation);
+        const { data:safeLegacyRow, error:safeError } = await sb.from("scrapbook_highlights")
+          .update({ data:safeLegacyData, updated_at:now() }).eq("id", String(legacySharedRow.id))
+          .eq("user_id", ownerId).select("*").single();
+        if (safeError) throw safeError;
+        return { highlight:highlightRowView(safeLegacyRow), duplicate:true, shared:true,
+          sharedHighlight:highlightRowView(safeLegacyRow), sharedReason:null };
+      }
     }
+    return { highlight:highlightRowView(row), duplicate:true, shared:false, sharedHighlight:null,
+      sharedReason:"destination-immutable" };
   }
-  if (row && targetScope === "shared" &&
-      (row.scope !== "shared" || String(row.relation_id || "") !== targetRelationId)) {
-    const { data, error } = await sb.from("scrapbook_highlights")
-      .update({ scope:"shared", relation_id:targetRelationId, data:record, updated_at:now() })
-      .eq("id", String(row.id)).eq("user_id", ownerId).select("*").single();
-    if (error) throw error;
-    row = data;
-  } else if (row && targetScope === "personal" && row.scope === "shared") {
+
+  if (row && targetScope === "personal" && row.scope === "shared") {
     // Never silently demote an existing shared memory because a retry happens
-    // after a relationship state change.
+    // after relationship state changes.
     return { highlight:highlightRowView(row), duplicate:true, shared:true, sharedHighlight:highlightRowView(row) };
   }
 
@@ -1186,10 +1344,17 @@ async function createHighlight(userId, input) {
     } else row = data;
   }
   const view = highlightRowView(row);
+  let sharedReason = null;
+  if (row.scope !== "shared") {
+    if (record.captureMode === "historical" && requestedRelationId) sharedReason = "historical-capture-requires-explicit-share";
+    else if (record.captureMode === "ongoing" && activeRelation && !partnerApprovedEveryRound) sharedReason = "room-consent-required";
+    else if (record.captureMode === "ongoing" && sharingFallbackReason) sharedReason = sharingFallbackReason;
+    else if (requestedRelationId && record.captureMode === "ongoing" && !activeRelation) sharedReason = "captured-relation-inactive";
+  }
   return {
     highlight:view, duplicate, shared:row.scope === "shared",
     sharedHighlight:row.scope === "shared" ? view : null,
-    sharedReason:requestedRelationId && row.scope !== "shared" ? "captured-relation-inactive" : null
+    sharedReason
   };
 }
 async function listHighlights(userId, scope = "personal", options = {}) {
@@ -1223,8 +1388,11 @@ async function listHighlights(userId, scope = "personal", options = {}) {
   let recoveryBudget = 4;
   return Promise.all(rows.map(async row => {
     const media = row?.data?.media;
+    const verifiedArtwork = media?.metadataIdentityVerified === true &&
+      String(media?.metadataProvider || "").toLowerCase() === "tmdb" && /^[1-9]\d*$/.test(String(media?.metadataId || ""));
+    const hasCandidate = [media?.artwork,media?.backdrop,...(Array.isArray(media?.artworkCandidates)?media.artworkCandidates:[])].some(isTmdbUrl);
     if (!media || !process.env.TMDB_API_TOKEN ||
-        (isTmdbUrl(media.artwork) && isTmdbUrl(media.backdrop)) || recoveryBudget <= 0) {
+        (verifiedArtwork && hasCandidate && isTmdbUrl(media.artwork) && isTmdbUrl(media.backdrop)) || recoveryBudget <= 0) {
       return highlightRowView(row);
     }
     recoveryBudget--;
@@ -1242,13 +1410,49 @@ async function listHighlights(userId, scope = "personal", options = {}) {
     }
   }));
 }
-async function shareHighlight(userId, highlightId) {
+function isVerifiedStoredInteractionParticipant(event, captureRoom) {
+  const type = String(event?.type || "");
+  const proofKind = type === "quick-reaction" ? "reaction" : type === "message-reaction" ? "messageReaction" :
+    type === "typing-start" || type === "typing-stop" ? "typing" : type === "seek" ? "highlight-seek" : "";
+  if (!proofKind || String(event?.highlightRoom || "") !== String(captureRoom || "") || event?.highlightConsent !== true) return false;
+  const proofInput = {
+    kind:proofKind,
+    eventId:highlightText(event.eventId,128),
+    highlightRoom:highlightText(event.highlightRoom,80),
+    id:highlightText(event.actorId,128),
+    actorAccountId:highlightText(event.actorAccountId,128) || null,
+    name:highlightText(event.actorName,24) || "Guest",
+    avatar:event.actorAvatar == null || String(event.actorAvatar) === "" ? null : highlightText(event.actorAvatar,8),
+    sentAt:Math.max(0,Number(event.sentAt)||0),
+    highlightConsent:true,
+    emoji:event.emoji == null ? undefined : highlightText(event.emoji,32),
+    messageId:event.messageId == null ? undefined : highlightText(event.messageId,128),
+    action:event.action == null ? undefined : (event.action === "remove" ? "remove" : "add"),
+    typing:type === "typing-start" ? true : type === "typing-stop" ? false : undefined,
+    fromSeconds:event.fromSeconds == null ? undefined : highlightNumber(event.fromSeconds),
+    toSeconds:event.toSeconds == null ? undefined : highlightNumber(event.toSeconds)
+  };
+  return !!(proofInput.actorAccountId && proofInput.id && proofInput.eventId && proofInput.sentAt &&
+    verifyHighlightInteraction(proofInput,event.highlightInteractionProof));
+}
+
+async function shareHighlight(userId, highlightId, options = {}) {
   const sb = getSupabaseAdmin();
   const row = await q(sb.from("scrapbook_highlights").select("*").eq("id", String(highlightId)).eq("user_id", String(userId)).is("deleted_at", null).maybeSingle());
   if (!row) return { ok:false, status:404, error:"Highlight not found." };
   if (row.scope === "shared") return { ok:true, duplicate:true, highlight:highlightRowView(row) };
+  if (options?.confirmed !== true) {
+    return { ok:false, status:428, error:"Confirm that you want to share this personal Highlight with your Our Story partner." };
+  }
+  if (row.data?.captureMode === "ongoing" &&
+      (row.data?.roomConsentVerified !== true || !row.data?.roomConsentEligibleRelationId)) {
+    return { ok:false, status:403, error:"This live Highlight cannot be shared because your Our Story partner was not verified in every original room approval." };
+  }
   const relation = await getActiveRelationRow(userId);
   if (!relation || !isActiveRelationRow(relation)) return { ok:false, status:409, error:"An active Our Story is required to share a Highlight." };
+  if (row.data?.captureMode === "ongoing" && String(row.data?.roomConsentEligibleRelationId || "") !== String(relation.id)) {
+    return { ok:false, status:403, error:"This live Highlight was not approved with your current Our Story partner in the original room." };
+  }
   const legacySharedRequestId = "hl_share_" + crypto.createHash("sha256")
     .update(`${String(userId)}|${row.request_id}|${relation.id}`).digest("hex").slice(0, 48);
   const legacySharedRow = await q(sb.from("scrapbook_highlights").select("*")
@@ -1266,9 +1470,33 @@ async function shareHighlight(userId, highlightId) {
     if (error) throw error;
     return { ok:true, duplicate:true, highlight:highlightRowView(safeLegacyRow) };
   }
+  // Historical captures do not have a unanimous live start-proof snapshot.
+  // Verify the original context using relay-signed authors/actors captured in
+  // this exact record (chat, playback and interaction events). A partner who
+  // was absent from the original room must not become a participant merely
+  // because the relationship exists now. Requiring a chat message specifically
+  // would incorrectly reject a present but quiet partner who controlled playback.
+  if (row.data?.captureMode !== "ongoing") {
+    const originalParticipants = new Set([
+      // Messages have already passed verifyHighlightMessage() before storage.
+      ...(Array.isArray(row.data?.messages) ? row.data.messages.map(item => item?.authorAccountId) : []),
+      // Playback actor IDs alone are client data. Count them only when the
+      // original capture persisted the relay verification result.
+      ...(Array.isArray(row.data?.playbackEvents) ? row.data.playbackEvents
+        .filter(item => item?.participantVerified === true).map(item => item?.actorAccountId) : []),
+      // Interaction events retain their proof; verify it again before treating
+      // the account as an original participant.
+      ...(Array.isArray(row.data?.interactionEvents) ? row.data.interactionEvents
+        .filter(item => isVerifiedStoredInteractionParticipant(item,row.data?.highlightRoom))
+        .map(item => item?.actorAccountId) : [])
+    ].filter(Boolean).map(String));
+    const memberIds = [String(relation.user1_id), String(relation.user2_id)];
+    if (!memberIds.every(memberId => originalParticipants.has(memberId))) {
+      return { ok:false, status:403, error:"This Highlight can only be shared when both Our Story members are verified in the original captured chat or playback activity. Keep it Personal otherwise." };
+    }
+  }
   // Sharing moves the same memory into Our Story; it does not leave a second
-  // personal copy behind. Our Story is pairwise, so a room guest who is not
-  // one of the two relationship members is not copied into this shared memory.
+  // personal copy behind. Our Story is pairwise, so guest messages are removed.
   const dataRecord = filterHighlightDataForRelation(row.data || {}, relation);
   if (!dataRecord.messages.length) return { ok:false, status:403, error:"Our Story Highlights can only include messages from its two members who opted in." };
   const { data, error } = await sb.from("scrapbook_highlights")
@@ -1304,10 +1532,21 @@ async function highlightForMember(userId, highlightId) {
   return { row, relation };
 }
 
+// Legacy versions wrote one physical shared row per relationship member.
+// Treat rows with the same request_id + relation_id as one logical Highlight
+// for every operation. New-format records normally return a one-row group.
+async function logicalSharedHighlightRows(row) {
+  if (!row || row.scope !== "shared" || !row.relation_id || !row.request_id) return row ? [row] : [];
+  const rows = await q(getSupabaseAdmin().from("scrapbook_highlights").select("*")
+    .eq("scope", "shared").eq("relation_id", String(row.relation_id))
+    .eq("request_id", String(row.request_id)).is("deleted_at", null));
+  return (rows || []).filter(item => item.scope === "shared" && String(item.relation_id) === String(row.relation_id));
+}
+
 async function editHighlight(userId, highlightId, patch = {}) {
   const access = await highlightForMember(userId, highlightId);
   if (access.error) return access;
-  const { row } = access;
+  const { row, relation } = access;
   const title = Object.prototype.hasOwnProperty.call(patch,"title")
     ? highlightText(patch.title,100).trim() : highlightText(row.data?.title,100).trim();
   const note = Object.prototype.hasOwnProperty.call(patch,"note")
@@ -1318,8 +1557,22 @@ async function editHighlight(userId, highlightId, patch = {}) {
   }
   const editAt = Math.max(now(), Number(row.updated_at || 0) + 1);
   const data = { ...(row.data || {}), title, note, lastEditedBy:String(userId), lastEditedAt:editAt };
-  let update = await getSupabaseAdmin().from("scrapbook_highlights").update({ data, updated_at:editAt })
-    .eq("id",String(highlightId)).eq("updated_at",Number(row.updated_at)).is("deleted_at",null).select("*").maybeSingle();
+  if (row.scope === "shared") {
+    // The database function locks and updates every physical mirror in one
+    // transaction, while validating the relationship member and CAS version.
+    const result = await getSupabaseAdmin().rpc("sp_edit_shared_highlight_logical", {
+      p_highlight_id:String(highlightId), p_user_id:String(userId),
+      p_expected_updated_at:Number(row.updated_at), p_data:data, p_updated_at:editAt
+    });
+    if (result.error) throw result.error;
+    if (result.data !== true) return { error:"This Highlight changed elsewhere. Refresh before editing again.", status:409 };
+    const rows = await logicalSharedHighlightRows(row);
+    const updated = rows.find(item => String(item.id) === String(highlightId)) || { ...row, data, updated_at:editAt };
+    return { highlight:highlightRowView({ ...updated, data, updated_at:editAt }) };
+  }
+  const update = await getSupabaseAdmin().from("scrapbook_highlights").update({ data, updated_at:editAt })
+    .eq("id",String(highlightId)).eq("user_id",String(userId))
+    .eq("updated_at",Number(row.updated_at)).is("deleted_at",null).select("*").maybeSingle();
   if (update.error) throw update.error;
   if (!update.data) return { error:"This Highlight changed elsewhere. Refresh before editing again.", status:409 };
   return { highlight:highlightRowView(update.data) };
@@ -1329,10 +1582,11 @@ async function hideSharedHighlight(userId, highlightId) {
   const access = await highlightForMember(userId, highlightId);
   if (access.error) return access;
   if (access.row.scope !== "shared") return { error:"Only shared Our Story Highlights can be hidden this way.", status:400 };
-  const sb = getSupabaseAdmin();
-  const { error } = await sb.from("scrapbook_highlight_hidden").upsert({
-    highlight_id:String(highlightId), user_id:String(userId), hidden_at:now()
-  }, { onConflict:"highlight_id,user_id" });
+  const rows = await logicalSharedHighlightRows(access.row);
+  const hiddenAt = now();
+  const hiddenRows = rows.map(item => ({ highlight_id:String(item.id), user_id:String(userId), hidden_at:hiddenAt }));
+  const { error } = await getSupabaseAdmin().from("scrapbook_highlight_hidden")
+    .upsert(hiddenRows, { onConflict:"highlight_id,user_id" });
   if (error) throw error;
   return { hidden:true };
 }
@@ -1341,8 +1595,10 @@ async function unhideSharedHighlight(userId, highlightId) {
   const access = await highlightForMember(userId, highlightId);
   if (access.error) return access;
   if (access.row.scope !== "shared") return { error:"Only shared Our Story Highlights can be restored here.", status:400 };
+  const rows = await logicalSharedHighlightRows(access.row);
+  const ids = rows.map(item => String(item.id));
   const { error } = await getSupabaseAdmin().from("scrapbook_highlight_hidden").delete()
-    .eq("highlight_id",String(highlightId)).eq("user_id",String(userId));
+    .in("highlight_id",ids).eq("user_id",String(userId));
   if (error) throw error;
   return { hidden:false };
 }
@@ -1360,20 +1616,27 @@ async function requestSharedHighlightRemoval(userId, highlightId) {
   if (access.error) return access;
   const { row, relation } = access;
   if (row.scope !== "shared" || !relation) return { error:"This is not a shared Our Story Highlight.", status:400 };
-  const recipientId = String(relation.user1_id) === String(userId) ? String(relation.user2_id) : String(relation.user1_id);
   const sb = getSupabaseAdmin();
-  const existing = await q(sb.from("scrapbook_highlight_removal_requests").select("*")
-    .eq("highlight_id",String(highlightId)).maybeSingle());
-  if (existing?.status === "pending") return { error:"A removal request is already waiting for your partner.", status:409, request:existing };
-  const request = { highlight_id:String(highlightId), requester_id:String(userId), recipient_id:recipientId, status:"pending", created_at:now(), updated_at:now() };
-  const result = existing
-    ? await sb.from("scrapbook_highlight_removal_requests").update(request).eq("highlight_id",String(highlightId)).select("*").single()
-    : await sb.from("scrapbook_highlight_removal_requests").insert(request).select("*").single();
-  if (result.error) {
-    if (String(result.error.code) === "23505") return { error:"A removal request is already waiting for your partner.", status:409 };
-    throw result.error;
+  const at = now();
+  const result = await sb.rpc("sp_request_shared_highlight_removal_logical", {
+    p_highlight_id:String(highlightId), p_user_id:String(userId), p_at:at
+  });
+  if (result.error) throw result.error;
+  if (result.data !== true) {
+    const rows = await logicalSharedHighlightRows(row);
+    const ids = rows.map(item => String(item.id));
+    const existing = await q(sb.from("scrapbook_highlight_removal_requests").select("*").in("highlight_id",ids));
+    const pending = (existing || []).find(item => item.status === "pending");
+    if (pending && String(pending.requester_id) === String(userId)) {
+      return { error:"A removal request is already waiting for your partner.", status:409, request:pending };
+    }
+    if (pending) return { error:"Your partner has already requested removal of this Highlight.", status:409, request:pending };
+    return { error:"This Highlight is no longer available for removal requests.", status:409 };
   }
-  return { request:result.data };
+  const rows = await logicalSharedHighlightRows(row);
+  const ids = rows.map(item => String(item.id));
+  const requests = await q(sb.from("scrapbook_highlight_removal_requests").select("*").in("highlight_id",ids));
+  return { request:(requests || []).find(item => String(item.requester_id) === String(userId) && item.status === "pending") || (requests || [])[0] || null };
 }
 
 async function respondSharedHighlightRemoval(userId, highlightId, decision) {
@@ -1383,9 +1646,11 @@ async function respondSharedHighlightRemoval(userId, highlightId, decision) {
   if (!request) return { error:"No pending removal request was found.", status:404 };
   const access = await highlightForMember(userId, highlightId);
   if (access.error || access.row.scope !== "shared") return { error:"Highlight not found.", status:404 };
+  const rows = await logicalSharedHighlightRows(access.row);
+  const ids = rows.map(item => String(item.id));
   if (decision === "approve") {
-    // One database transaction changes the request and soft-deletes the shared
-    // record. This avoids a half-approved state if either write fails.
+    // The relay RPC approves the request and soft-deletes every physical mirror
+    // for this logical request_id + relationship in one database transaction.
     const { data, error } = await sb.rpc("sp_approve_shared_highlight_removal", {
       p_highlight_id:String(highlightId), p_user_id:String(userId)
     });
@@ -1396,18 +1661,24 @@ async function respondSharedHighlightRemoval(userId, highlightId, decision) {
     return { request:updated, removed:true };
   }
   if (decision !== "decline") return { error:"Choose approve or decline.", status:400 };
-  const { data, error } = await sb.from("scrapbook_highlight_removal_requests").update({ status:"declined", updated_at:now() })
-    .eq("highlight_id",String(highlightId)).eq("recipient_id",String(userId)).eq("status","pending").select("*").maybeSingle();
+  const { data, error } = await sb.from("scrapbook_highlight_removal_requests")
+    .update({ status:"declined", updated_at:now() })
+    .in("highlight_id",ids).eq("recipient_id",String(userId)).eq("status","pending").select("*");
   if (error) throw error;
-  if (!data) return { error:"This request was already handled.", status:409 };
-  return { request:data, removed:false };
+  if (!data?.length) return { error:"This request was already handled.", status:409 };
+  return { request:data[0], removed:false };
 }
 
 async function cancelSharedHighlightRemoval(userId, highlightId) {
-  const { data, error } = await getSupabaseAdmin().from("scrapbook_highlight_removal_requests").update({ status:"cancelled", updated_at:now() })
-    .eq("highlight_id",String(highlightId)).eq("requester_id",String(userId)).eq("status","pending").select("*").maybeSingle();
+  const access = await highlightForMember(userId, highlightId);
+  if (access.error || access.row.scope !== "shared") return { error:"Highlight not found.", status:404 };
+  const rows = await logicalSharedHighlightRows(access.row);
+  const ids = rows.map(item => String(item.id));
+  const { data, error } = await getSupabaseAdmin().from("scrapbook_highlight_removal_requests")
+    .update({ status:"cancelled", updated_at:now() })
+    .in("highlight_id",ids).eq("requester_id",String(userId)).eq("status","pending").select("*");
   if (error) throw error;
-  return data ? { request:data, cancelled:true } : { error:"No pending request you can cancel was found.", status:404 };
+  return data?.length ? { request:data[0], cancelled:true } : { error:"No pending request you can cancel was found.", status:404 };
 }
 
 async function getHighlights(userId) {

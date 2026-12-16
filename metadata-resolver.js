@@ -79,19 +79,24 @@ async function seasonCounts(id, numberOfSeasons, seasons) {
 // Episode 1" queries TMDB as "Lanterns". Similarity scoring needs the bare
 // title; the noisy form scored 0.25 against the correct show and was rejected.
 function cleanQuery(v) {
-  const stripNoise = value => clean(value, MAX_TITLE)
-    .replace(/\bS\s*\d{1,2}\s*[:x.\-]?\s*E\s*\d{1,3}\b/ig, " ")
-    .replace(/\bseason\s*\d+\b/ig, " ").replace(/\bepisode\s*\d+\b/ig, " ").replace(/\bep\.?\s*\d+\b/ig, " ")
-    .replace(/\((?:19|20)\d{2}\)/g, " ").replace(/\s(?:19|20)\d{2}$/, " ")
-    .replace(/\b(?:full movie|full film|watch online|watch free|online free|free online|hd|1080p|720p)\b/ig, " ")
-    .replace(/\s+[-\u2013\u2014]\s*$/g, " ").replace(/^\s*[-\u2013\u2014]\s+/g, " ")
-    .replace(/^[|\u2022\s]+|[|\u2022\s]+$/g, " ");
-  // Episode-first titles can contain the series name in a later pipe segment:
-  // "EPISODE 102 | Bachelor Point | S5 | Cast | Channel".
-  const parts = clean(v, MAX_TITLE).split('|').map(stripNoise);
+  const source = clean(v, MAX_TITLE);
+  const hadSeasonMarker = /\b(?:s\s*\d{1,2}|season\s*\d{1,2}|episode\s*\d{1,3}|ep\.?\s*\d{1,3})\b/i.test(source);
+  const stripNoise = value => {
+    let text = clean(value, MAX_TITLE)
+      .replace(/\bS\s*\d{1,2}\s*[:x.\-]?\s*E\s*\d{1,3}\b/ig, " ")
+      .replace(/\bS(?:eason)?\s*\d{1,2}\b/ig, " ")
+      .replace(/\bseason\s*\d+\b/ig, " ").replace(/\bepisode\s*\d+\b/ig, " ").replace(/\bep\.?\s*\d+\b/ig, " ")
+      .replace(/\s*[([{](?:19|20)\d{2}[)\]}]\s*/g, " ").replace(/\s+(?:19|20)\d{2}\s*$/, " ")
+      .replace(/\b(?:download|watch\s+online|watch\s+free|stream\s+online|full\s+episode|full\s+movie|full\s+film|web[- ]?dl|web[- ]?rip|blu[- ]?ray|brrip|1080p|720p|480p|2160p|4k|hdrip)\b.*$/ig, " ")
+      .replace(/\s*[-\u2013\u2014|•]+\s*$/g, " ");
+    if (hadSeasonMarker) text = text.replace(/\s+(?:bangla|bengali|hindi|urdu|tamil|telugu|english|subbed|dubbed)\s*$/i, " ");
+    return text.replace(/^[|\u2022\s\-\u2013\u2014:]+|[|\u2022\s\-\u2013\u2014:]+$/g, " ").replace(/\s+/g, " ").trim();
+  };
+  // Episode-first titles can contain the series name in a later pipe segment.
+  const parts = source.split('|').map(stripNoise);
   const meaningful = parts.find(part => part.length >= 3
     && !/^(?:episode(?:\s*\d+)?|ep\.?\s*\d+|season\s*\d+|s\s*\d{1,2}|watch|video|player|stream|untitled)$/i.test(part));
-  return clean(meaningful || stripNoise(v));
+  return clean(meaningful || stripNoise(source));
 }
 
 function slugQueries(pathname) {
@@ -192,7 +197,12 @@ async function resolveUncached(input = {}) {
         selected = { id: knownProviderId };
         contentType = knownType === 'tv' ? (wantsAnime ? 'anime' : 'series') : 'movie';
       } else {
-        return null;
+        // A stale provider ID must not poison the whole lookup. Fall through
+        // to exact title+year search, which is independently identity-checked
+        // again at the detail endpoint before any artwork is accepted.
+        preloadedDetails = null;
+        selected = null;
+        contentType = null;
       }
     }
   }
@@ -320,39 +330,48 @@ function resolve(input={}) {
 async function recoverArtwork(entry={}) {
   const type=entry.contentType==='movie'?'movie':['series','anime'].includes(entry.contentType)?'tv':null;
   if(!type)return {artwork:null,backdrop:null};
-  const rawTitle=clean(entry.canonicalTitle||entry.title);
-  const pageTitle=clean(entry.title||entry.canonicalTitle);
-  if(!rawTitle||!pageTitle||normTitle(cleanQuery(rawTitle))!==normTitle(cleanQuery(pageTitle)))return {artwork:null,backdrop:null};
+  const rawTitle=cleanQuery(entry.canonicalTitle||entry.title);
+  const pageTitle=cleanQuery(entry.title||entry.canonicalTitle);
+  if(!rawTitle||!pageTitle||normTitle(rawTitle)!==normTitle(pageTitle))return {artwork:null,backdrop:null};
+  const year=Number(entry.metadataYear)||Number(rawTitle.match(/\b((?:19|20)\d{2})\b/)?.[1])||null;
   let id=entry.metadataProvider==='tmdb'&&/^[1-9]\d*$/.test(String(entry.metadataId||''))?String(entry.metadataId):null;
+  let details=null;
+  // Stored IDs are candidates, not proof. If the old ID is gone or names a
+  // different title, recover by the exact normalized title and year instead
+  // of permanently giving up on artwork.
+  if(id){
+    details=await tmdb(`/${type}/${id}?language=en-US`);
+    const detailNames=type==='movie'?['title','original_title']:['name','original_name'];
+    if(!details){ id=null; }
+    else if(!exactNameMatch(details,rawTitle,detailNames)){ id=null; details=null; }
+  }
   if(!id){
-    const title=cleanQuery(rawTitle);
-    const year=entry.metadataYear||Number(rawTitle.match(/\b((?:19|20)\d{2})\b/)?.[1])||null;
-    if(!title||/^(?:untitled|video on|episode \d+)/i.test(title))return {artwork:null,backdrop:null};
-    const data=await tmdb(`/search/${type}?query=${encodeURIComponent(title)}&include_adult=false&language=en-US&page=1`);
+    if(!rawTitle||/^(?:untitled|video on|episode \d+)/i.test(rawTitle))return {artwork:null,backdrop:null};
+    const data=await tmdb(`/search/${type}?query=${encodeURIComponent(rawTitle)}&include_adult=false&language=en-US&page=1`);
     if(!data)return {artwork:null,backdrop:null,transient:true};
     const hits=(data?.results||[]).filter(x=>
-      [x.title,x.original_title,x.name,x.original_name].some(v=>v&&normTitle(v)===normTitle(title))&&
-      (!year||Number(String(x.release_date||x.first_air_date||'').slice(0,4))===Number(year)));
+      [x.title,x.original_title,x.name,x.original_name].some(v=>v&&normTitle(v)===normTitle(rawTitle))&&
+      (!year||Number(String(x.release_date||x.first_air_date||'').slice(0,4))===year));
     if(hits.length!==1)return {artwork:null,backdrop:null};
     id=String(hits[0].id);
+    details=await tmdb(`/${type}/${id}?language=en-US`);
+    if(!details)return {artwork:null,backdrop:null,transient:true};
   }
-  const details=await tmdb(`/${type}/${id}?language=en-US`);
-  if(!details)return {artwork:null,backdrop:null,transient:true};
   const detailNames=type==='movie'?['title','original_title']:['name','original_name'];
   if(!exactNameMatch(details,rawTitle,detailNames))return {artwork:null,backdrop:null};
-  // Cards use the series poster/backdrop, not a fabricated episode portrait.
-  // Confirm a numbered episode exists before attaching show assets to it.
   if(type==='tv'&&entry.season!=null&&entry.episode!=null){
     if(!(Number.isInteger(Number(entry.season))&&Number(entry.season)>=0&&Number(entry.episode)>0))return {artwork:null,backdrop:null};
     const ep=await tmdb(`/tv/${id}/season/${Number(entry.season)}/episode/${Number(entry.episode)}?language=en-US`);
     if(!ep)return {artwork:null,backdrop:null,transient:true};
   }
-  const detailTitle = clean(type==='movie' ? (details.title || details.original_title) : (details.name || details.original_name));
-  const detailYear = Number(String(details.release_date || details.first_air_date || '').slice(0,4)) || null;
+  const detailTitle=clean(type==='movie'?(details.title||details.original_title):(details.name||details.original_name));
+  const detailYear=Number(String(details.release_date||details.first_air_date||'').slice(0,4))||null;
   return {
     metadataProvider:'tmdb', metadataId:String(id), metadataYear:detailYear,
     metadataIdentityVerified:true, canonicalTitle:detailTitle,
-    artwork:image(details.poster_path), backdrop:image(details.backdrop_path,'w1280')
+    artwork:image(details.poster_path), backdrop:image(details.backdrop_path,'w1280'),
+    artworkCandidates:[image(details.poster_path),image(details.backdrop_path,'w1280')].filter(Boolean)
   };
 }
-module.exports = { resolve, recoverArtwork };
+
+module.exports = { resolve, recoverArtwork, cleanQuery };

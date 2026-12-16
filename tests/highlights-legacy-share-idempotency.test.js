@@ -30,7 +30,7 @@ const store=require('../scrapbook-store');
   fake.tables.scrapbook_highlights.push({id:'hl_existing_shared_twin',user_id:'user-a',scope:'shared',relation_id:'rel-a-b',
     request_id:legacyRequestId,data:{...personal.highlight.data,sharedFromRequestId:capture.requestId},
     created_at:sentAt,updated_at:sentAt,deleted_at:null});
-  const firstRetry=await store.createHighlight('user-a',{...capture,relationId:'rel-a-b'});
+  const firstRetry=await store.createHighlight('user-a',{...capture,relationId:'rel-a-b',legacyShareRecovery:true});
   assert.equal(firstRetry.shared,true,'first retry discovers and retains the legacy shared twin');
   assert.equal(firstRetry.highlight.id,'hl_existing_shared_twin');
   const personalRow=fake.tables.scrapbook_highlights.find(row=>row.request_id===capture.requestId);
@@ -65,9 +65,10 @@ const store=require('../scrapbook-store');
   fake.queryLog.length=0;
   const freshCapture={...capture,requestId:'hl_fresh_shared_save_12345678',relationId:'rel-a-b'};
   const freshSave=await store.createHighlight('user-a',freshCapture);
-  assert.equal(freshSave.shared,true,'fresh capture follows the ordinary shared-save path');
+  assert.equal(freshSave.shared,false,'a fresh historical capture remains personal until its owner explicitly shares it');
+  assert.equal(freshSave.highlight.scope,'personal');
   const highlightSelects=fake.queryLog.filter(item=>item.table==='scrapbook_highlights'&&item.op==='select').length;
   assert.equal(highlightSelects,1,'fresh saves perform only the existing request-id lookup, not the legacy synthetic-key lookup');
 
-  console.log('Legacy shared retry idempotency: PASS (soft-deleted/no-row legacy copies resolve to existing twin; no repeat write; fresh saves avoid the recovery lookup)');
+  console.log('Legacy shared retry idempotency: PASS (explicit legacy-share retries resolve existing twins; soft-deleted/no-row recovery is idempotent; fresh historical captures remain private)');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -146,12 +146,14 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.strictEqual((await store.listHighlights('user-b','personal')).length,0,'private record is not visible to another account');
   fake.tables.relations.push({id:'rel-a-b',user1_id:'user-a',user2_id:'user-b',created_at:Date.now(),accepted_at:Date.now(),archived_at:null,ended_at:null});
 
-  const shared=await store.shareHighlight('user-a',first.highlight.id);
+  const missingShareConfirmation=await store.shareHighlight('user-a',first.highlight.id);
+  assert.strictEqual(missingShareConfirmation.status,428,'manual sharing requires an explicit confirmation signal');
+  const shared=await store.shareHighlight('user-a',first.highlight.id,{confirmed:true});
   assert.strictEqual(shared.ok,true);
   assert.strictEqual(shared.highlight.scope,'shared');
   assert.strictEqual((await store.listHighlights('user-a','personal')).length,0,'sharing moves the Highlight out of My Scrapbook instead of leaving a duplicate');
   assert.strictEqual((await store.listHighlights('user-b','shared')).length,1,'active relationship partner can read explicitly shared Highlight');
-  const sharedRetry=await store.shareHighlight('user-a',first.highlight.id);
+  const sharedRetry=await store.shareHighlight('user-a',first.highlight.id,{confirmed:true});
   assert.strictEqual(sharedRetry.duplicate,true,'repeated share does not create a second shared record');
 
   // Reconcile the exact dual-row pattern created by older releases: when a
@@ -166,7 +168,7 @@ function makeHighlight(requestId='hl_123456789abc') {
     request_id:legacySharedRequestId,data:{...legacyPersonal.highlight.data,sharedFromRequestId:legacyInput.requestId},
     created_at:Date.now(),updated_at:Date.now(),deleted_at:null
   });
-  const reconciledLegacy = await store.createHighlight('user-a',{...legacyInput,relationId:'rel-a-b'});
+  const reconciledLegacy = await store.createHighlight('user-a',{...legacyInput,relationId:'rel-a-b',legacyShareRecovery:true});
   assert.strictEqual(reconciledLegacy.highlight.id,'hl_legacy_shared_row','legacy shared row is retained as the canonical copy');
   assert.strictEqual((await store.listHighlights('user-a','personal')).some(row=>row.id===legacyPersonal.highlight.id),false,
     'legacy personal duplicate is removed from My Scrapbook');
@@ -175,7 +177,7 @@ function makeHighlight(requestId='hl_123456789abc') {
 
   // Automatic Our Story persistence writes one shared row directly and
   // remains idempotent across retries.
-  const automaticInput = makeHighlight('hl_auto_story_123456');
+  const automaticInput = makeApprovedLiveHighlight('hl_auto_story_123456');
   const personalFirst = await store.createHighlight('user-a', { ...automaticInput, relationId:'rel-a-b' });
   assert.strictEqual(personalFirst.shared, true, 'capture with an active relation is stored directly in Our Story');
   assert.strictEqual(personalFirst.highlight.scope, 'shared', 'the saved record itself has shared scope');
@@ -195,14 +197,17 @@ function makeHighlight(requestId='hl_123456789abc') {
   guestMessage.highlightProof = signHighlightMessage(guestMessage);
   threePersonInput.messages.push(partnerMessage, guestMessage);
   threePersonInput.playbackEvents.push({type:'pause',actorId:'member-c',actorAccountId:'user-c',actorName:'Casey',actorAvatar:'🐱',segmentIndex:0,positionSeconds:2541,sentAt:Date.now()+6000});
-  const pairOnly = await store.createHighlight('user-a', { ...threePersonInput, relationId:'rel-a-b' });
+  const pairPrivate = await store.createHighlight('user-a', { ...threePersonInput, relationId:'rel-a-b' });
+  assert.equal(pairPrivate.highlight.scope,'personal','historical captures never infer a shared destination from the current relationship');
+  const pairOnly = await store.shareHighlight('user-a',pairPrivate.highlight.id,{confirmed:true});
   assert.deepStrictEqual(pairOnly.highlight.data.messages.map(message=>message.authorAccountId).sort(), ['user-a','user-b'],
-    'Our Story contains only messages from its two relationship members');
+    'an explicitly shared historical Highlight contains only messages from its two relationship members');
 
-  // Shared management uses a normal capture-time Our Story Highlight.
+  // Shared management uses an explicitly confirmed historical Highlight move.
   const explicitSharedInput = makeHighlight('hl_shared_management_123');
-  const explicitShared = await store.createHighlight('user-a',{...explicitSharedInput,relationId:'rel-a-b'});
-  assert.equal(explicitShared.highlight.scope,'shared','explicit Our Story destination is stored in shared scope');
+  const explicitPersonal = await store.createHighlight('user-a',{...explicitSharedInput,relationId:'rel-a-b'});
+  const explicitShared = await store.shareHighlight('user-a',explicitPersonal.highlight.id,{confirmed:true});
+  assert.equal(explicitShared.highlight.scope,'shared','explicit confirmed share moves the Highlight into Our Story');
 
   // Both relationship members may edit shared presentation metadata, but the
   // captured messages, authorship and timestamps remain immutable.
@@ -263,7 +268,7 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.strictEqual((await store.listHighlights('user-b','shared')).length, 4, 'automatic sharing is idempotent');
   const wrongRelation = await store.createHighlight('user-a', { ...makeHighlight('hl_wrong_relation_123'), relationId:'rel-not-owned' });
   assert.strictEqual(wrongRelation.shared, false, 'unowned or inactive relation ID cannot create a shared copy');
-  assert.strictEqual(wrongRelation.sharedReason, 'captured-relation-inactive', 'inactive captured relation is explicitly distinguished from a transient unconfirmed share');
+  assert.strictEqual(wrongRelation.sharedReason, 'historical-capture-requires-explicit-share', 'historical capture remains personal regardless of a client-supplied current relation');
   const firstRemoval=await store.requestSharedHighlightRemoval('user-a',shared.highlight.id);
   assert.strictEqual(firstRemoval.request.status,'pending','shared deletion begins as a partner approval request');
   const deleted=await store.respondSharedHighlightRemoval('user-b',shared.highlight.id,'approve');
@@ -284,7 +289,7 @@ function makeHighlight(requestId='hl_123456789abc') {
   // must reuse that same row rather than create a second memory.
   const convergeInput = makeHighlight('hl_manual_auto_converge_123');
   const convergePersonal = await store.createHighlight('user-a', convergeInput);
-  const manualCopy = await store.shareHighlight('user-a', convergePersonal.highlight.id);
+  const manualCopy = await store.shareHighlight('user-a', convergePersonal.highlight.id,{confirmed:true});
   assert.strictEqual(manualCopy.highlight.id, convergePersonal.highlight.id, 'manual sharing moves the original row instead of creating a second copy');
   assert.strictEqual((await store.listHighlights('user-a','personal')).length, 1, 'moved shared memory no longer appears in personal list');
   const autoRetryAfterManual = await store.createHighlight('user-a', { ...convergeInput, relationId:'rel-a-b' });
@@ -355,7 +360,7 @@ function makeHighlight(requestId='hl_123456789abc') {
     request_id:'hl_legacy_live_no_proof_123',data:{...liveWithoutApproval,requestId:'hl_legacy_live_no_proof_123'},
     created_at:Date.now(),updated_at:Date.now(),deleted_at:null
   });
-  const blockedShare = await store.shareHighlight('user-a','legacy-live-no-proof');
+  const blockedShare = await store.shareHighlight('user-a','legacy-live-no-proof',{confirmed:true});
   assert.strictEqual(blockedShare.ok, false, 'manual Share cannot bypass the room approval requirement');
   assert.strictEqual(blockedShare.status, 403);
 
@@ -365,6 +370,80 @@ function makeHighlight(requestId='hl_123456789abc') {
   const blockedPair = await store.createHighlight('user-a', liveApprovalMissingPartner);
   assert.strictEqual(blockedPair.shared, false, 'a signed room approval without the Our Story partner is not enough');
   assert.strictEqual(blockedPair.sharedReason, 'room-consent-required');
+  const blockedPairShare = await store.shareHighlight('user-a',blockedPair.highlight.id,{confirmed:true});
+  assert.strictEqual(blockedPairShare.status,403,
+    'a live capture whose signed snapshots omitted the Our Story partner cannot be manually moved into that relationship');
+
+  const missingConsentRequest = makeApprovedLiveHighlight('hl_live_missing_request_id_123');
+  missingConsentRequest.roomConsentRequestId = null;
+  await assert.rejects(() => store.createHighlight('user-a', missingConsentRequest), error => error.status === 403,
+    'a valid proof without the current consent request ID is rejected');
+  const mismatchedConsentRequest = makeApprovedLiveHighlight('hl_live_mismatched_request_id_123');
+  mismatchedConsentRequest.roomConsentRequestId = 'hl_room_unrelated_request_123';
+  await assert.rejects(() => store.createHighlight('user-a', mismatchedConsentRequest), error => error.status === 403,
+    'the current consent request ID must match the signed latest proof');
+  const staleTopLevelProof = makeApprovedLiveHighlight('hl_live_stale_latest_proof_123');
+  const staleProof = staleTopLevelProof.roomConsentProof;
+  const laterProof = signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:'hl_room_later_approval_123',
+    captureRequestId:staleTopLevelProof.requestId, initiatorClientId:'member-a', initiatorAccountId:'user-a',
+    mediaId:'got-s3e9', approvedAt:Date.now()+1, participantSnapshot:[
+      {clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'}
+    ] });
+  staleTopLevelProof.roomConsentApprovals = [staleProof, laterProof];
+  await assert.rejects(() => store.createHighlight('user-a', staleTopLevelProof), error => error.status === 403,
+    'an older top-level proof cannot be replayed when a newer approval is in the capture history');
+
+  // If the room was approved but the captured chat contains only a guest's
+  // eligible message, retain the creator's private capture instead of rejecting
+  // the entire cloud save or placing guest content in Our Story.
+  const guestOnlyLive = makeApprovedLiveHighlight('hl_live_guest_only_123');
+  guestOnlyLive.messages[0].authorId = 'member-c';
+  guestOnlyLive.messages[0].authorAccountId = 'user-c';
+  guestOnlyLive.messages[0].authorName = guestOnlyLive.messages[0].name = 'Guest';
+  guestOnlyLive.messages[0].highlightProof = signHighlightMessage(guestOnlyLive.messages[0]);
+  const guestOnlyResult = await store.createHighlight('user-a', guestOnlyLive);
+  assert.strictEqual(guestOnlyResult.shared, false, 'guest-only chat is never placed in a pair relationship Highlight');
+  assert.strictEqual(guestOnlyResult.highlight.scope, 'personal');
+  assert.strictEqual(guestOnlyResult.sharedReason, 'no-relationship-messages');
+  assert.strictEqual(guestOnlyResult.highlight.data.messages[0].authorAccountId, 'user-c',
+    'the valid personal capture retains its approved guest message');
+
+  // A partner present only in a later resume approval cannot retroactively
+  // authorize earlier capture segments that began without that partner.
+  const partnerJoinedLate = makeApprovedLiveHighlight('hl_live_partner_joined_late_123', {
+    participantClientIds:['member-a','member-c'], participantAccountIds:['user-a','user-c']
+  });
+  const firstRoundProof = partnerJoinedLate.roomConsentProof;
+  const resumedConsentRequestId = 'hl_room_partner_joined_late_resume_123';
+  const resumedPartnerProof = signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:resumedConsentRequestId,
+    captureRequestId:partnerJoinedLate.requestId, initiatorClientId:'member-a', initiatorAccountId:'user-a',
+    mediaId:'got-s3e9', approvedAt:Date.now()+1, participantSnapshot:[
+      {clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'},{clientId:'member-c',accountId:'user-c'}
+    ] });
+  partnerJoinedLate.roomConsentRequestId = resumedConsentRequestId;
+  partnerJoinedLate.roomConsentProof = resumedPartnerProof;
+  partnerJoinedLate.roomConsentApprovals = [firstRoundProof,resumedPartnerProof];
+  const partnerJoinedLateResult = await store.createHighlight('user-a',partnerJoinedLate);
+  assert.strictEqual(partnerJoinedLateResult.shared,false,
+    'a partner who joins only during a later resume cannot authorize the earlier segment for Our Story');
+  assert.strictEqual(partnerJoinedLateResult.sharedReason,'room-consent-required');
+
+  // A modified client cannot omit an earlier approval round and submit only a
+  // later valid proof: the exact ordered history must match relay memory.
+  const truncatedHistory = makeApprovedLiveHighlight('hl_live_truncated_history_123');
+  const truncatedFirstProof = truncatedHistory.roomConsentProof;
+  const truncatedResumeId = 'hl_room_truncated_resume_123';
+  const truncatedLatestProof = signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:truncatedResumeId,
+    captureRequestId:truncatedHistory.requestId, initiatorClientId:'member-a', initiatorAccountId:'user-a',
+    mediaId:'got-s3e9', approvedAt:Date.now()+1, participantSnapshot:[
+      {clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'}
+    ] });
+  truncatedHistory.roomConsentRequestId = truncatedResumeId;
+  truncatedHistory.roomConsentProof = truncatedLatestProof;
+  truncatedHistory.roomConsentApprovals = [truncatedLatestProof];
+  assert.notStrictEqual(truncatedFirstProof,truncatedLatestProof);
+  await assert.rejects(() => store.createHighlight('user-a',truncatedHistory), error => error.status === 403,
+    'a valid latest proof cannot replace the complete relay-registered approval history');
 
   const approvedLive = makeApprovedLiveHighlight('hl_live_approved_pair_123');
   const lateGuestMessage = makeMessage('message-late-guest','member-d');
@@ -372,12 +451,13 @@ function makeHighlight(requestId='hl_123456789abc') {
   lateGuestMessage.name = lateGuestMessage.authorName = 'Late guest';
   lateGuestMessage.highlightProof = signHighlightMessage(lateGuestMessage);
   approvedLive.messages.push(lateGuestMessage);
+  const lateGuestSentAt = Date.now();
   const lateGuestInteraction = {
     eventId:'event-late-guest', type:'quick-reaction', actorId:'member-d', actorAccountId:'user-d',
-    actorName:'Late guest', actorAvatar:'🐱', sentAt:Date.now(), positionSeconds:2538,
+    actorName:'Late guest', actorAvatar:'🐱', sentAt:lateGuestSentAt, positionSeconds:2538,
     segmentIndex:0, highlightConsent:true, highlightRoom:'ROOM01', emoji:'🔥',
     highlightInteractionProof:signHighlightInteraction({kind:'reaction',eventId:'event-late-guest',highlightRoom:'ROOM01',
-      id:'member-d',actorAccountId:'user-d',name:'Late guest',avatar:'🐱',sentAt:Date.now(),highlightConsent:true,emoji:'🔥'})
+      id:'member-d',actorAccountId:'user-d',name:'Late guest',avatar:'🐱',sentAt:lateGuestSentAt,highlightConsent:true,emoji:'🔥'})
   };
   approvedLive.interactionEvents.push(lateGuestInteraction);
   const approvedShared = await store.createHighlight('user-a', approvedLive);
@@ -391,6 +471,14 @@ function makeHighlight(requestId='hl_123456789abc') {
     'server persistence excludes signed interaction events from a connection outside the approved participant snapshot');
   const approvedRetry = await store.createHighlight('user-a', approvedLive);
   assert.strictEqual(approvedRetry.duplicate, true, 'retry reuses the same approved shared Highlight');
+  const lateRetryWithoutLocalProofCache = {...approvedLive};
+  delete lateRetryWithoutLocalProofCache.roomConsentProof;
+  delete lateRetryWithoutLocalProofCache.roomConsentApprovals;
+  const lateApprovedRetry = await store.createHighlight('user-a',lateRetryWithoutLocalProofCache);
+  assert.strictEqual(lateApprovedRetry.duplicate,true,
+    'a previously committed server-verified capture remains idempotent after client proof cache loss or relay restart');
+  assert.strictEqual(lateApprovedRetry.highlight.scope,'shared',
+    'the late idempotency retry cannot change the already committed destination');
 
   const resumedLive = makeApprovedLiveHighlight('hl_live_resumed_identity_123');
   const originalResumeProof = resumedLive.roomConsentProof;

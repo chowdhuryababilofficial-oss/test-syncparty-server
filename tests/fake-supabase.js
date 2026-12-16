@@ -230,15 +230,55 @@ function guardState(old, next) {
 }
 const same = (a, b) => (a == null && b == null) || (a != null && b != null && (typeof a === 'number' || typeof b === 'number' ? Number(a) === Number(b) : String(a) === String(b)));
 const RPC = {
+  sp_request_shared_highlight_removal_logical: ({p_highlight_id,p_user_id,p_at}) => {
+    const anchor=T('scrapbook_highlights').find(r=>String(r.id)===String(p_highlight_id)&&r.scope==='shared'&&r.deleted_at==null);
+    if(!anchor||!anchor.request_id||!anchor.relation_id)return false;
+    const relation=T('relations').find(r=>String(r.id)===String(anchor.relation_id));
+    if(!relation||![String(relation.user1_id),String(relation.user2_id)].includes(String(p_user_id)))return false;
+    const recipient=String(relation.user1_id)===String(p_user_id)?String(relation.user2_id):String(relation.user1_id);
+    const group=T('scrapbook_highlights').filter(r=>r.scope==='shared'&&String(r.request_id)===String(anchor.request_id)&&String(r.relation_id)===String(anchor.relation_id)&&r.deleted_at==null);
+    if(!group.length)return false;
+    const ids=new Set(group.map(r=>String(r.id)));
+    const prior=T('scrapbook_highlight_removal_requests').filter(r=>ids.has(String(r.highlight_id)));
+    if(prior.some(r=>!['cancelled','declined'].includes(r.status)))return false;
+    const at=Number(p_at)||Date.now();
+    for(const row of group){
+      const existing=T('scrapbook_highlight_removal_requests').find(r=>String(r.highlight_id)===String(row.id));
+      if(existing)Object.assign(existing,{requester_id:String(p_user_id),recipient_id:recipient,status:'pending',created_at:at,updated_at:at});
+      else T('scrapbook_highlight_removal_requests').push({highlight_id:String(row.id),requester_id:String(p_user_id),recipient_id:recipient,status:'pending',created_at:at,updated_at:at});
+    }
+    return true;
+  },
+  sp_edit_shared_highlight_logical: ({p_highlight_id,p_user_id,p_expected_updated_at,p_data,p_updated_at}) => {
+    const anchor=T('scrapbook_highlights').find(r=>String(r.id)===String(p_highlight_id)&&r.scope==='shared'&&r.deleted_at==null);
+    if(!anchor||!anchor.request_id||!anchor.relation_id)return false;
+    const relation=T('relations').find(r=>String(r.id)===String(anchor.relation_id));
+    if(!relation||![String(relation.user1_id),String(relation.user2_id)].includes(String(p_user_id)))return false;
+    const group=T('scrapbook_highlights').filter(r=>r.scope==='shared'&&String(r.request_id)===String(anchor.request_id)&&String(r.relation_id)===String(anchor.relation_id)&&r.deleted_at==null);
+    if(!group.length||group.some(r=>Number(r.updated_at)!==Number(p_expected_updated_at)))return false;
+    const at=Number(p_updated_at)||Date.now();
+    for(const row of group){row.data=clone(p_data);row.updated_at=at;}
+    return true;
+  },
   sp_approve_shared_highlight_removal: ({p_highlight_id,p_user_id}) => {
     const request=T('scrapbook_highlight_removal_requests').find(r=>String(r.highlight_id)===String(p_highlight_id)&&String(r.recipient_id)===String(p_user_id)&&r.status==='pending');
     const highlight=T('scrapbook_highlights').find(r=>String(r.id)===String(p_highlight_id)&&r.scope==='shared'&&r.deleted_at==null);
-    if(!request||!highlight)return false;
+    if(!request||!highlight||!highlight.request_id||!highlight.relation_id)return false;
     const relation=T('relations').find(r=>String(r.id)===String(highlight.relation_id));
     const members=relation&&((String(relation.user1_id)===String(request.requester_id)&&String(relation.user2_id)===String(request.recipient_id))||
-      (String(relation.user2_id)===String(request.requester_id)&&String(relation.user1_id)===String(request.recipient_id)));
+      (String(relation.user2_id)===String(request.requester_id)&&String(relation.user1_id)===String(request.recipient_id))) &&
+      [String(relation.user1_id),String(relation.user2_id)].includes(String(p_user_id));
     if(!members)return false;
-    const at=Date.now(); request.status='approved'; request.updated_at=at; highlight.deleted_at=at; highlight.updated_at=at;
+    const group=T('scrapbook_highlights').filter(r=>r.scope==='shared'&&String(r.request_id)===String(highlight.request_id)&&String(r.relation_id)===String(highlight.relation_id)&&r.deleted_at==null);
+    if(!group.length)return false;
+    const ids=new Set(group.map(r=>String(r.id)));
+    const at=Date.now();
+    for(const row of group){row.deleted_at=at;row.updated_at=at;}
+    for(const rr of T('scrapbook_highlight_removal_requests')){
+      if(ids.has(String(rr.highlight_id))&&String(rr.requester_id)===String(request.requester_id)&&String(rr.recipient_id)===String(request.recipient_id)&&rr.status==='pending'){
+        rr.status='approved';rr.updated_at=at;
+      }
+    }
     return true;
   },
   sp_account_notifications_read: ({ p_user_id, p_ids }) => {

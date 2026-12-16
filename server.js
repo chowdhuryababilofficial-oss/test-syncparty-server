@@ -417,7 +417,7 @@ const httpServer = http.createServer(async (req, res) => {
     }
     if (path === "/api/scrapbook/highlights/share" && req.method === "POST") {
       const user=await requireUser(req,res); if(!user)return; const b=await readJson(req);
-      const result=await scrapbook.shareHighlight(user.id,b.highlightId);
+      const result=await scrapbook.shareHighlight(user.id,b.highlightId,{confirmed:b.confirmed===true});
       if(result.error){json(res,result.status||400,{ok:false,error:result.error});return;}
       json(res,200,{ok:true,...result});return;
     }

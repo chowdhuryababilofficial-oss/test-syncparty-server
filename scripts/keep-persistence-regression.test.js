@@ -140,7 +140,7 @@ async function main() {
   {
     const db=createDb();decision(db);
     const store=loadStore(finalStorePath,db);
-    const result=await store.saveSitting('user-A',{sittingId:'sit_keep_0001',seq:1,entry:episode(),watchSecCum:30,togetherSecCum:8});
+    const result=await store.saveSitting('user-A',{sittingId:'sit_keep_0001',seq:1,entry:episode(),watchSecCum:30,togetherSecCum:8,manualKeep:true});
     assert.equal(result.ok,true);
     assert.equal(result.persisted,undefined); // persistence marker belongs to HTTP route
     assert.equal(result.target.destination,'PERSONAL');
@@ -289,7 +289,7 @@ async function main() {
     const v2Entry={...episode(),sourceKey:'episode:tmdb:556:s1:e10',title:'Second Example Show',canonicalTitle:'Second Example Show',metadataId:'556'};
     decision(db,v2Entry.sourceKey);
     const sittingUrl=`http://127.0.0.1:${port}/api/scrapbook/sittings/save`;
-    response=await fetch(sittingUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer keep-http-test-token','X-Request-ID':'keep-http-sitting-003','X-SyncParty-Operation':'sitting-save'},body:JSON.stringify({sittingId:'sit_keep_0001',seq:1,entry:v2Entry,watchSecCum:30,togetherSecCum:0})});
+    response=await fetch(sittingUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer keep-http-test-token','X-Request-ID':'keep-http-sitting-003','X-SyncParty-Operation':'sitting-save'},body:JSON.stringify({sittingId:'sit_keep_0001',seq:1,entry:v2Entry,watchSecCum:30,togetherSecCum:0,manualKeep:true})});
     const sittingBody=await response.json();
     assert.equal(response.status,200);assert.equal(sittingBody.persisted,true);
     const sittingLog=capturedInfo.find(args=>args[0]==='[SyncParty Scrapbook keep]'&&args[1]?.requestId==='keep-http-sitting-003');
@@ -301,7 +301,7 @@ async function main() {
     db.tables.sitting_decisions.push({sitting_id:'sit_keep_ignored',user_id:'user-A',source_key:ignoredEntry.sourceKey,destination:'PERSONAL',chapter_id:null,co_sitting_id:null,reason:'solo',decided_at:1700000000000,last_active_at:1700000000000});
     db.tables.journey_state.push({id:'removed-j1',space:'u:user-A',journey_key:'removed example show',generation:1,removed_at:1700000000100});
     const beforeIgnored=db.tables.scrapbook_entries.length;
-    response=await fetch(sittingUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer keep-http-test-token','X-Request-ID':'keep-http-ignored-004','X-SyncParty-Operation':'sitting-save'},body:JSON.stringify({sittingId:'sit_keep_ignored',seq:1,entry:ignoredEntry,watchSecCum:30,togetherSecCum:0})});
+    response=await fetch(sittingUrl,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer keep-http-test-token','X-Request-ID':'keep-http-ignored-004','X-SyncParty-Operation':'sitting-save'},body:JSON.stringify({sittingId:'sit_keep_ignored',seq:1,entry:ignoredEntry,watchSecCum:30,togetherSecCum:0,manualKeep:true})});
     const ignoredBody=await response.json();
     assert.equal(response.status,409);assert.equal(ignoredBody.persisted,false);assert.equal(ignoredBody.ignored,'removed');
     assert.equal(db.tables.scrapbook_entries.length,beforeIgnored,'ignored sitting must not write a memory');

@@ -1,5 +1,53 @@
 const crypto = require("crypto");
 
+// The relay is the authority for the complete ordered approval history. A
+// client-supplied array of individually valid proofs is not sufficient: a
+// modified client could otherwise omit an earlier start/resume round. Keep
+// compact proof hashes in bounded process memory for the lifetime of retries.
+const ROOM_APPROVAL_HISTORY_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_ROOM_APPROVAL_HISTORIES = 4096;
+const roomApprovalHistories = new Map();
+function roomApprovalHistoryKey(fields) {
+  return JSON.stringify([String(fields.room || ""), String(fields.captureRequestId || ""), String(fields.initiatorAccountId || "")]);
+}
+function pruneRoomApprovalHistories(now = Date.now()) {
+  for (const [key, entry] of roomApprovalHistories) {
+    if (entry.expiresAt <= now) roomApprovalHistories.delete(key);
+  }
+  while (roomApprovalHistories.size > MAX_ROOM_APPROVAL_HISTORIES) {
+    const oldest = roomApprovalHistories.keys().next().value;
+    if (oldest == null) break;
+    roomApprovalHistories.delete(oldest);
+  }
+}
+function rememberRoomApprovalProof(fields, token) {
+  const now = Date.now();
+  pruneRoomApprovalHistories(now);
+  const key = roomApprovalHistoryKey(fields);
+  let entry = roomApprovalHistories.get(key);
+  if (!entry) {
+    entry = { proofHashes:[], expiresAt:now + ROOM_APPROVAL_HISTORY_TTL_MS };
+    roomApprovalHistories.set(key, entry);
+  }
+  const digest = crypto.createHash("sha256").update(token).digest("hex");
+  if (!entry.proofHashes.includes(digest)) {
+    if (entry.proofHashes.length >= 32) return false;
+    entry.proofHashes.push(digest);
+  }
+  entry.expiresAt = now + ROOM_APPROVAL_HISTORY_TTL_MS;
+  // Refresh insertion order so a frequently resumed capture is not evicted
+  // ahead of older, inactive histories when the bounded map reaches capacity.
+  roomApprovalHistories.delete(key);
+  roomApprovalHistories.set(key, entry);
+  return true;
+}
+function getRoomApprovalProofHistory(room, captureRequestId, initiatorAccountId) {
+  pruneRoomApprovalHistories();
+  const key = JSON.stringify([String(room || ""), String(captureRequestId || ""), String(initiatorAccountId || "")]);
+  const entry = roomApprovalHistories.get(key);
+  return entry ? entry.proofHashes.slice() : null;
+}
+
 // Derive a feature-specific signing key from the server-only Supabase secret.
 // An explicit dedicated key can override it without exposing any secret to clients.
 function signingKey(purpose = "message") {
@@ -114,7 +162,9 @@ function signHighlightRoomStartProof(input) {
       !fields.participantSnapshot.length || fields.participantSnapshot.length !== fields.participantClientIds.length) return null;
   const body = Buffer.from(JSON.stringify(stable(fields))).toString("base64url");
   const signature = crypto.createHmac("sha256", key).update(body).digest("base64url");
-  return `v1.${body}.${signature}`;
+  const token = `v1.${body}.${signature}`;
+  if (!rememberRoomApprovalProof(fields, token)) return null;
+  return token;
 }
 function verifyHighlightRoomStartProof(proof) {
   const key = signingKey("room-start");
@@ -136,4 +186,4 @@ function verifyHighlightRoomStartProof(proof) {
 }
 
 module.exports = { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction,
-  signHighlightRoomStartProof, verifyHighlightRoomStartProof };
+  signHighlightRoomStartProof, verifyHighlightRoomStartProof, getRoomApprovalProofHistory };
