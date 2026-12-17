@@ -89,6 +89,10 @@ function cleanQuery(v) {
       .replace(/\s*[([{](?:19|20)\d{2}[)\]}]\s*/g, " ").replace(/\s+(?:19|20)\d{2}\s*$/, " ")
       .replace(/\b(?:download|watch\s+online|watch\s+free|stream\s+online|full\s+episode|full\s+movie|full\s+film|web[- ]?dl|web[- ]?rip|blu[- ]?ray|brrip|1080p|720p|480p|2160p|4k|hdrip)\b.*$/ig, " ")
       .replace(/\s*[-\u2013\u2014|•]+\s*$/g, " ");
+    // Strip explicit audio-track suffixes without treating a plain language
+    // word as noise: "Shrek the Halls Hindi ORG English" -> "Shrek the Halls".
+    const language = "(?:english|hindi|bangla|bengali|urdu|tamil|telugu|malayalam|punjabi|japanese|korean|chinese|arabic|french|spanish|german|portuguese|russian|thai|indonesian|vietnamese)";
+    text = text.replace(new RegExp("\\s+" + language + "\\s+org\\s+" + language + "\\s*$", "i"), " ");
     if (hadSeasonMarker) text = text.replace(/\s+(?:bangla|bengali|hindi|urdu|tamil|telugu|english|subbed|dubbed)\s*$/i, " ");
     return text.replace(/^[|\u2022\s\-\u2013\u2014:]+|[|\u2022\s\-\u2013\u2014:]+$/g, " ").replace(/\s+/g, " ").trim();
   };
