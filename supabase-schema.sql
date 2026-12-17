@@ -1224,6 +1224,11 @@ create table if not exists public.scrapbook_highlight_removal_requests (
 );
 create index if not exists scrapbook_highlight_removal_recipient_idx
   on public.scrapbook_highlight_removal_requests(recipient_id, status, updated_at desc);
+create index if not exists scrapbook_highlights_shared_logical_idx
+  on public.scrapbook_highlights(relation_id, request_id)
+  where scope = 'shared' and deleted_at is null;
+create index if not exists scrapbook_highlight_removal_requester_idx
+  on public.scrapbook_highlight_removal_requests(requester_id, updated_at desc);
 
 alter table public.scrapbook_highlight_hidden enable row level security;
 alter table public.scrapbook_highlight_removal_requests enable row level security;
@@ -1234,55 +1239,92 @@ grant all on table public.scrapbook_highlight_removal_requests to service_role;
 
 -- Atomic partner approval: request status and Highlight removal commit or roll
 -- back together. The function is callable only by the relay service role.
-create or replace function public.sp_edit_shared_highlight_logical(
-  p_highlight_id text, p_user_id text, p_expected_updated_at bigint, p_data jsonb, p_updated_at bigint
-) returns boolean
-language plpgsql
-security invoker
-set search_path = public
-as $$
-declare
+CREATE OR REPLACE FUNCTION public.sp_edit_shared_highlight_logical(
+  p_highlight_id text,
+  p_user_id text,
+  p_expected_updated_at bigint,
+  p_data jsonb,
+  p_updated_at bigint
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
   v_request_id text;
   v_relation_id text;
   v_rows integer := 0;
-begin
-  select h.request_id, h.relation_id into v_request_id, v_relation_id
-    from public.scrapbook_highlights h
-   where h.id = p_highlight_id and h.scope = 'shared' and h.deleted_at is null;
-  if v_request_id is null or v_relation_id is null then return false; end if;
-  if not exists (select 1 from public.relations r where r.id = v_relation_id and (r.user1_id = p_user_id or r.user2_id = p_user_id)) then return false; end if;
-  perform h.id from public.scrapbook_highlights h
-   where h.scope = 'shared' and h.relation_id = v_relation_id and h.request_id = v_request_id and h.deleted_at is null
-   order by h.id for update;
-  if not exists (select 1 from public.scrapbook_highlights h where h.scope = 'shared' and h.relation_id = v_relation_id and h.request_id = v_request_id and h.deleted_at is null)
-     or exists (select 1 from public.scrapbook_highlights h where h.scope = 'shared' and h.relation_id = v_relation_id and h.request_id = v_request_id and h.deleted_at is null and h.updated_at is distinct from p_expected_updated_at) then return false; end if;
-  update public.scrapbook_highlights set data = p_data, updated_at = p_updated_at
-   where scope = 'shared' and relation_id = v_relation_id and request_id = v_request_id and deleted_at is null;
-  get diagnostics v_rows = row_count;
-  return v_rows > 0;
-end;
-$$;
-revoke all on function public.sp_edit_shared_highlight_logical(text,text,bigint,jsonb,bigint) from public, anon, authenticated;
-grant execute on function public.sp_edit_shared_highlight_logical(text,text,bigint,jsonb,bigint) to service_role;
+BEGIN
+  SELECT h.request_id, h.relation_id
+    INTO v_request_id, v_relation_id
+    FROM public.scrapbook_highlights h
+   WHERE h.id = p_highlight_id
+     AND h.scope = 'shared'
+     AND h.deleted_at IS NULL;
+  IF v_request_id IS NULL OR v_relation_id IS NULL THEN RETURN false; END IF;
 
--- Create a removal request for every physical mirror in one transaction. The
--- logical group lock serializes concurrent requests aimed at either mirror.
-create or replace function public.sp_request_shared_highlight_removal_logical(
+  IF NOT EXISTS (
+    SELECT 1 FROM public.relations r
+     WHERE r.id = v_relation_id
+       AND (r.user1_id = p_user_id OR r.user2_id = p_user_id)
+  ) THEN RETURN false; END IF;
+
+  PERFORM h.id
+    FROM public.scrapbook_highlights h
+   WHERE h.scope = 'shared'
+     AND h.relation_id = v_relation_id
+     AND h.request_id = v_request_id
+     AND h.deleted_at IS NULL
+   ORDER BY h.id
+   FOR UPDATE;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.scrapbook_highlights h
+     WHERE h.scope = 'shared'
+       AND h.relation_id = v_relation_id
+       AND h.request_id = v_request_id
+       AND h.deleted_at IS NULL
+  ) OR EXISTS (
+    SELECT 1 FROM public.scrapbook_highlights h
+     WHERE h.scope = 'shared'
+       AND h.relation_id = v_relation_id
+       AND h.request_id = v_request_id
+       AND h.deleted_at IS NULL
+       AND h.updated_at IS DISTINCT FROM p_expected_updated_at
+  ) THEN RETURN false; END IF;
+
+  UPDATE public.scrapbook_highlights
+     SET data = p_data,
+         updated_at = p_updated_at
+   WHERE scope = 'shared'
+     AND relation_id = v_relation_id
+     AND request_id = v_request_id
+     AND deleted_at IS NULL;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  RETURN v_rows > 0;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.sp_edit_shared_highlight_logical(text,text,bigint,jsonb,bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_edit_shared_highlight_logical(text,text,bigint,jsonb,bigint) TO service_role;
+
+-- Create/reopen a removal request for every physical mirror in one transaction.
+-- Every operation locks Highlight mirrors first, in the same deterministic order.
+CREATE OR REPLACE FUNCTION public.sp_request_shared_highlight_removal_logical(
   p_highlight_id text,
   p_user_id text,
   p_at bigint
-) returns boolean
-language plpgsql
-security invoker
-set search_path = public
-as $$
-declare
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
   v_request_id text;
   v_relation_id text;
   v_recipient_id text;
   v_group_count integer := 0;
   v_rows integer := 0;
-begin
+BEGIN
   SELECT h.request_id, h.relation_id
     INTO v_request_id, v_relation_id
     FROM public.scrapbook_highlights h
@@ -1306,6 +1348,7 @@ begin
      AND h.deleted_at IS NULL
    ORDER BY h.id
    FOR UPDATE;
+
   SELECT count(*) INTO v_group_count
     FROM public.scrapbook_highlights h
    WHERE h.scope = 'shared'
@@ -1346,53 +1389,106 @@ begin
     RAISE EXCEPTION 'Could not create a complete logical Highlight removal request';
   END IF;
   RETURN true;
-end;
+END;
 $$;
-revoke all on function public.sp_request_shared_highlight_removal_logical(text,text,bigint) from public, anon, authenticated;
-grant execute on function public.sp_request_shared_highlight_removal_logical(text,text,bigint) to service_role;
+REVOKE ALL ON FUNCTION public.sp_request_shared_highlight_removal_logical(text,text,bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_request_shared_highlight_removal_logical(text,text,bigint) TO service_role;
 
-
-create or replace function public.sp_approve_shared_highlight_removal(
-  p_highlight_id text, p_user_id text
-) returns boolean
-language plpgsql
-security invoker
-set search_path = public
-as $$
-declare
+-- Approval updates the request and soft-deletes every mirror atomically.
+-- Lock all Highlight rows first and request rows second in deterministic order.
+CREATE OR REPLACE FUNCTION public.sp_approve_shared_highlight_removal(
+  p_highlight_id text,
+  p_user_id text
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = ''
+AS $$
+DECLARE
   v_request_id text;
   v_relation_id text;
   v_requester_id text;
   v_recipient_id text;
   v_now bigint := floor(extract(epoch from clock_timestamp()) * 1000)::bigint;
   v_rows integer := 0;
-begin
-  select h.request_id, h.relation_id, rr.requester_id, rr.recipient_id
-    into v_request_id, v_relation_id, v_requester_id, v_recipient_id
-    from public.scrapbook_highlight_removal_requests rr
-    join public.scrapbook_highlights h on h.id = rr.highlight_id
-   where rr.highlight_id = p_highlight_id and rr.recipient_id = p_user_id and rr.status = 'pending'
-     and h.scope = 'shared' and h.deleted_at is null
-   for update of rr, h;
-  if v_request_id is null or v_relation_id is null then return false; end if;
-  if v_recipient_id <> p_user_id or not exists (
-    select 1 from public.relations r where r.id = v_relation_id
-     and ((r.user1_id = v_requester_id and r.user2_id = v_recipient_id) or (r.user2_id = v_requester_id and r.user1_id = v_recipient_id))
-  ) then return false; end if;
-  perform h.id from public.scrapbook_highlights h
-   where h.scope = 'shared' and h.relation_id = v_relation_id and h.request_id = v_request_id and h.deleted_at is null
-   order by h.id for update;
-  update public.scrapbook_highlight_removal_requests rr set status = 'approved', updated_at = v_now
-   where rr.highlight_id in (select h.id from public.scrapbook_highlights h where h.scope = 'shared' and h.relation_id = v_relation_id and h.request_id = v_request_id and h.deleted_at is null)
-     and rr.requester_id = v_requester_id and rr.recipient_id = v_recipient_id and rr.status = 'pending';
-  get diagnostics v_rows = row_count;
-  if v_rows = 0 then return false; end if;
-  update public.scrapbook_highlights set deleted_at = v_now, updated_at = v_now
-   where scope = 'shared' and relation_id = v_relation_id and request_id = v_request_id and deleted_at is null;
-  get diagnostics v_rows = row_count;
-  if v_rows = 0 then raise exception 'Shared Highlight logical group is no longer available'; end if;
-  return true;
-end;
+BEGIN
+  -- Read the immutable logical group key without taking locks.
+  SELECT h.request_id, h.relation_id
+    INTO v_request_id, v_relation_id
+    FROM public.scrapbook_highlights h
+   WHERE h.id = p_highlight_id
+     AND h.scope = 'shared'
+     AND h.deleted_at IS NULL;
+  IF v_request_id IS NULL OR v_relation_id IS NULL THEN RETURN false; END IF;
+
+  -- Same lock order as request creation/edit: Highlight rows by ID first.
+  PERFORM h.id
+    FROM public.scrapbook_highlights h
+   WHERE h.scope = 'shared'
+     AND h.relation_id = v_relation_id
+     AND h.request_id = v_request_id
+     AND h.deleted_at IS NULL
+   ORDER BY h.id
+   FOR UPDATE;
+
+  -- Then lock the group's request rows by highlight ID. This avoids a lock
+  -- cycle when approval races a request submitted through the other mirror.
+  PERFORM rr.highlight_id
+    FROM public.scrapbook_highlight_removal_requests rr
+    JOIN public.scrapbook_highlights h ON h.id = rr.highlight_id
+   WHERE h.scope = 'shared'
+     AND h.relation_id = v_relation_id
+     AND h.request_id = v_request_id
+     AND h.deleted_at IS NULL
+   ORDER BY rr.highlight_id
+   FOR UPDATE OF rr;
+
+  -- Re-read after locks; a concurrent decline/cancel/approval may have won.
+  SELECT rr.requester_id, rr.recipient_id
+    INTO v_requester_id, v_recipient_id
+    FROM public.scrapbook_highlight_removal_requests rr
+    JOIN public.scrapbook_highlights h ON h.id = rr.highlight_id
+   WHERE rr.highlight_id = p_highlight_id
+     AND rr.recipient_id = p_user_id
+     AND rr.status = 'pending'
+     AND h.scope = 'shared'
+     AND h.relation_id = v_relation_id
+     AND h.request_id = v_request_id
+     AND h.deleted_at IS NULL;
+  IF NOT FOUND THEN RETURN false; END IF;
+
+  IF v_recipient_id <> p_user_id OR NOT EXISTS (
+    SELECT 1 FROM public.relations r
+     WHERE r.id = v_relation_id
+       AND ((r.user1_id = v_requester_id AND r.user2_id = v_recipient_id)
+         OR (r.user2_id = v_requester_id AND r.user1_id = v_recipient_id))
+  ) THEN RETURN false; END IF;
+
+  UPDATE public.scrapbook_highlight_removal_requests rr
+     SET status = 'approved', updated_at = v_now
+   WHERE rr.highlight_id IN (
+     SELECT h.id FROM public.scrapbook_highlights h
+      WHERE h.scope = 'shared'
+        AND h.relation_id = v_relation_id
+        AND h.request_id = v_request_id
+        AND h.deleted_at IS NULL
+   )
+     AND rr.requester_id = v_requester_id
+     AND rr.recipient_id = v_recipient_id
+     AND rr.status = 'pending';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows = 0 THEN RETURN false; END IF;
+
+  UPDATE public.scrapbook_highlights
+     SET deleted_at = v_now, updated_at = v_now
+   WHERE scope = 'shared'
+     AND relation_id = v_relation_id
+     AND request_id = v_request_id
+     AND deleted_at IS NULL;
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows = 0 THEN RAISE EXCEPTION 'Shared Highlight logical group is no longer available'; END IF;
+  RETURN true;
+END;
 $$;
-revoke all on function public.sp_approve_shared_highlight_removal(text,text) from public, anon, authenticated;
-grant execute on function public.sp_approve_shared_highlight_removal(text,text) to service_role;
+REVOKE ALL ON FUNCTION public.sp_approve_shared_highlight_removal(text,text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sp_approve_shared_highlight_removal(text,text) TO service_role;

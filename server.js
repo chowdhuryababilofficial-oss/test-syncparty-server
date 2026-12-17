@@ -1,5 +1,6 @@
 const http = require("http");
 const crypto = require("crypto");
+const PACKAGE_VERSION = require("./package.json").version;
 const { WebSocketServer } = require("ws");
 const { createRoomGuard, getClientIp, isValidRoomCode, roomAdmission } = require("./room-guard");
 const { normalizeEmail, createEmailUser, authenticateEmail, getUserById, getGoogleUser, createGoogleUser, updateGoogleUser, createSession, resolveSession, revokeSession, publicUser, setPartyIdentity, getAccountPreferences, setQuickReactions, markNotificationsRead } = require("./auth-store");
@@ -69,7 +70,7 @@ function googleConfig() { return { clientId: process.env.GOOGLE_CLIENT_ID || "" 
 const httpServer = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") { json(res,204,{}); return; }
   if (req.url === "/health" || req.url === "/") {
-    json(res,200,{ ok:true, name:"SyncParty Relay", version:"0.7.1" });
+    json(res,200,{ ok:true, name:"SyncParty Relay", version:PACKAGE_VERSION });
     return;
   }
   if (!req.url.startsWith("/api/")) { json(res,404,{ok:false,error:"Not found"}); return; }
