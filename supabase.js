@@ -1,4 +1,4 @@
-const { createClient } = require("@supabase/supabase-js");
+Dconst { createClient } = require("@supabase/supabase-js");
 
 let client = null;
 
