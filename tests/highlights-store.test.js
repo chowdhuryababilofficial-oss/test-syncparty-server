@@ -130,8 +130,24 @@ function makeHighlight(requestId='hl_123456789abc') {
     'relay-signed pause/resume actor identity is accepted and retained');
   const forgedPlayback = {...signedPlayback,playbackEvents:signedPlayback.playbackEvents.map(event=>
     event.eventId===playbackActor.eventId ? {...event,actorName:'Impostor'} : event)};
-  assert.throws(()=>store.normalizeHighlightRecord(forgedPlayback),/invalid or outside its saved segment/,
-    'tampering with relay-signed playback actor identity is rejected');
+  const forgedNormalized=store.normalizeHighlightRecord(forgedPlayback);
+  assert(!forgedNormalized.playbackEvents.some(event=>event.actorName==='Impostor'||event.participantVerified===true),
+    'tampering with relay-signed playback actor identity: the forged event is dropped and never stored');
+  assert.strictEqual(forgedNormalized.messages.length,signedPlayback.messages.length,
+    'a forged optional playback event never invalidates the otherwise valid messages');
+  // The client does not send a consent flag; relay validity comes only from the HMAC (which covers highlightConsent:true).
+  const clientShaped=makeHighlight('hl_client_shaped_playback_1');
+  const csAt=Date.now()+12000;
+  const csActor={...playbackActor,eventId:'playback_command_client1',sentAt:csAt};
+  clientShaped.playbackEvents.push({type:'pause',eventId:csActor.eventId,actorId:csActor.id,actorAccountId:csActor.actorAccountId,
+    actorName:csActor.name,actorAvatar:csActor.avatar,sentAt:csAt,positionSeconds:2541,segmentIndex:0,
+    highlightInteractionProof:signHighlightInteraction(csActor)});
+  assert(store.normalizeHighlightRecord(clientShaped).playbackEvents.some(event=>event.positionSeconds===2541&&event.participantVerified===true),
+    'real client-shaped relay-signed playback event (no consent flag, no room) verifies from the signature alone');
+  const unsignedPlayback={...clientShaped,playbackEvents:clientShaped.playbackEvents.map(event=>
+    event.eventId===csActor.eventId ? {...event,highlightInteractionProof:null,highlightConsent:true} : event)};
+  assert(!store.normalizeHighlightRecord(unsignedPlayback).playbackEvents.some(event=>event.positionSeconds===2541),
+    'a client-asserted highlightConsent:true without a relay signature is not accepted');
   assert.strictEqual(first.highlight.data.createdBy, 'member-a', 'highlight creator identity survives server normalization');
   assert.strictEqual(first.highlight.data.createdByName, 'Alex', 'highlight creator display name survives server normalization');
   assert.strictEqual(first.highlight.data.messages[0].playbackPaused,false,'message pause state is derived from signed media snapshot');
@@ -139,7 +155,11 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.strictEqual(first.highlight.data.interactionEvents[0].actorAvatar,'🐼','relay-signed actor avatars survive server normalization');
   const badInteraction=makeHighlight('hl_forged_interaction_123');
   badInteraction.interactionEvents[0].emoji='💀';
-  assert.throws(()=>store.normalizeHighlightRecord(badInteraction),/relay-issued consent proof/,'server rejects tampered interaction history');
+  const badInteractionNormalized=store.normalizeHighlightRecord(badInteraction);
+  assert.strictEqual(badInteractionNormalized.interactionEvents.length,makeHighlight('hl_ref_interaction_1234').interactionEvents.length-1,
+    'a tampered interaction event is dropped and never stored');
+  assert(!badInteractionNormalized.interactionEvents.some(event=>event.emoji==='💀'),'tampered interaction content is not retained');
+  assert.strictEqual(badInteractionNormalized.messages.length,badInteraction.messages.length,'tampered optional interaction never invalidates valid messages');
   const retry=await store.createHighlight('user-a',input);
   assert.strictEqual(retry.duplicate,true,'idempotent request returns original record');
   assert.strictEqual((await store.listHighlights('user-a','personal')).length,1);
@@ -444,6 +464,164 @@ function makeHighlight(requestId='hl_123456789abc') {
   assert.notStrictEqual(truncatedFirstProof,truncatedLatestProof);
   await assert.rejects(() => store.createHighlight('user-a',truncatedHistory), error => error.status === 403,
     'a valid latest proof cannot replace the complete relay-registered approval history');
+
+  // ---- Approval history across relay restarts / other instances (stateless chain) ----
+  {
+    const proofMod = require('../highlight-proof');
+    const crypto = require('crypto');
+    const restart = () => proofMod.__testOnly.clearRoomApprovalHistories();
+    const snapshotAB = [{clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'}];
+    const round = (requestId, consentId, at) => signHighlightRoomStartProof({ room:'ROOM01', consentRequestId:consentId,
+      captureRequestId:requestId, initiatorClientId:'member-a', initiatorAccountId:'user-a', mediaId:'got-s3e9',
+      approvedAt:at, participantSnapshot:snapshotAB });
+    const live = (requestId, approvals) => {
+      // Build the record directly: makeApprovedLiveHighlight would sign (and register) an extra round.
+      const input = makeHighlight(requestId);
+      Object.assign(input, { captureMode:'ongoing', relationId:'rel-a-b', createdByAccountId:'user-a', highlightRoom:'ROOM01', roomConsentVersion:1 });
+      input.roomConsentApprovals = approvals; input.roomConsentProof = approvals[approvals.length-1];
+      input.roomConsentRequestId = verifyHighlightRoomStartProof(input.roomConsentProof).consentRequestId;
+      return input;
+    };
+    const parse = token => verifyHighlightRoomStartProof(token);
+    const digestOf = token => crypto.createHash('sha256').update(token).digest('hex');
+
+    // R1: approval, then the relay restarts BEFORE the capture is saved (the previous code failed closed here).
+    restart();
+    const r1Id = 'hl_chain_restart_after_123';
+    const r1p1 = round(r1Id,'hl_room_chain_r1p1_123',Date.now());
+    restart();
+    const r1 = live(r1Id,[r1p1]);
+    const r1Result = await store.createHighlight('user-a', r1);
+    assert.strictEqual(r1Result.shared, true, 'a valid single-round approval still saves to Our Story after a relay restart');
+
+    // R2: restart BETWEEN two rounds; the resume round is an anchor and the genuine 2-round chain still verifies.
+    restart();
+    const r2Id = 'hl_chain_restart_between_123';
+    const r2p1 = round(r2Id,'hl_room_chain_r2p1_123',Date.now());
+    restart();
+    const r2p2 = round(r2Id,'hl_room_chain_r2p2_123',Date.now()+1);
+    assert.strictEqual(parse(r2p2).previousDigest,'','after a restart the resume round is an anchor (relay has no memory of round one)');
+    const r2Result = await store.createHighlight('user-a', live(r2Id,[r2p1,r2p2]));
+    assert.strictEqual(r2Result.shared, true, 'a restart between approval rounds does not lose the capture');
+
+    // R3: same instance, two rounds: round two is cryptographically chained to round one.
+    restart();
+    const r3Id = 'hl_chain_same_instance_123';
+    const r3p1 = round(r3Id,'hl_room_chain_r3p1_123',Date.now());
+    const r3p2 = round(r3Id,'hl_room_chain_r3p2_123',Date.now()+1);
+    assert.strictEqual(parse(r3p2).previousDigest, digestOf(r3p1), 'round two signs the digest of round one');
+    const r3Result = await store.createHighlight('user-a', live(r3Id,[r3p1,r3p2]));
+    assert.strictEqual(r3Result.shared, true, 'a complete chained history verifies');
+
+    // R4: omitting the first round fails even when relay memory is empty (restart) - the chain itself proves the gap.
+    restart();
+    const r4Id = 'hl_chain_truncated_stateless_123';
+    const r4p1 = round(r4Id,'hl_room_chain_r4p1_123',Date.now());
+    const r4p2 = round(r4Id,'hl_room_chain_r4p2_123',Date.now()+1);
+    restart();
+    await assert.rejects(() => store.createHighlight('user-a', live(r4Id,[r4p2])), e => e.status === 403,
+      'a truncated history is rejected statelessly (round two is signed as following round one)');
+
+    // R5: reordered / duplicated / spliced histories are rejected.
+    restart();
+    const r5Id = 'hl_chain_reordered_123';
+    const r5p1 = round(r5Id,'hl_room_chain_r5p1_123',Date.now());
+    const r5p2 = round(r5Id,'hl_room_chain_r5p2_123',Date.now()+1);
+    const r5p3 = round(r5Id,'hl_room_chain_r5p3_123',Date.now()+2);
+    restart();
+    await assert.rejects(() => store.createHighlight('user-a', live(r5Id,[r5p1,r5p3])), e => e.status === 403, 'a missing middle round is rejected');
+    await assert.rejects(() => store.createHighlight('user-a', live(r5Id,[r5p2,r5p1,r5p3])), e => e.status === 403, 'a reordered history is rejected');
+    await assert.rejects(() => store.createHighlight('user-a', live(r5Id,[r5p1,r5p2,r5p2,r5p3])), e => e.status === 403, 'a duplicated round is rejected');
+    const otherCapture = round('hl_chain_other_capture_123','hl_room_chain_other_123',Date.now());
+    await assert.rejects(() => store.createHighlight('user-a', live(r5Id,[r5p1,otherCapture,r5p3])), e => e.status === 403, 'a round from another capture cannot be spliced in');
+    const tampered = r5p1.split('.'); tampered[2] = tampered[2].slice(0,-2) + (tampered[2].endsWith('AA') ? 'BB' : 'AA');
+    await assert.rejects(() => store.createHighlight('user-a', live(r5Id,[tampered.join('.'),r5p2,r5p3])), e => e.status === 403, 'a tampered signature is rejected');
+    assert.strictEqual((await store.createHighlight('user-a', live(r5Id,[r5p1,r5p2,r5p3]))).shared, true, 'the untouched three-round chain verifies');
+
+    // R6: relay memory present but a different instance signed an extra round: memory must be one contiguous run.
+    restart();
+    const r6Id = 'hl_chain_instance_hop_123';
+    const r6p1 = round(r6Id,'hl_room_chain_r6p1_123',Date.now());
+    restart();                                   // "instance B" signs round two without knowing round one
+    const r6p2 = round(r6Id,'hl_room_chain_r6p2_123',Date.now()+1);
+    const r6Result = await store.createHighlight('user-a', live(r6Id,[r6p1,r6p2]));
+    assert.strictEqual(r6Result.shared, true, 'rounds signed by different relay instances verify as one capture');
+
+    // R7: legacy tokens (issued before chaining existed) stay valid as one round, and never as an unprovable multi-round history.
+    const legacyToken = token => {
+      const key = crypto.createHmac('sha256', process.env.HIGHLIGHT_SIGNING_SECRET || '').update('syncparty:highlight-room-start-proof:v1').digest();
+      const fields = JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString('utf8')); delete fields.previousDigest;
+      const stable = v => Array.isArray(v) ? v.map(stable) : (v && typeof v === 'object') ? Object.keys(v).sort().reduce((o,k)=>(o[k]=stable(v[k]),o),{}) : v;
+      const body = Buffer.from(JSON.stringify(stable(fields))).toString('base64url');
+      return `v1.${body}.${crypto.createHmac('sha256',key).update(body).digest('base64url')}`;
+    };
+    restart();
+    const r7Id = 'hl_chain_legacy_single_123';
+    const r7Legacy = legacyToken(round(r7Id,'hl_room_chain_r7p1_123',Date.now()));
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(parse(r7Legacy),'previousDigest'), false, 'legacy fixture has no chain link');
+    restart();
+    assert.strictEqual((await store.createHighlight('user-a', live(r7Id,[r7Legacy]))).shared, true, 'an in-flight legacy single-round capture still saves after a deploy');
+    restart();
+    const r8Id = 'hl_chain_legacy_multi_123';
+    const r8a = legacyToken(round(r8Id,'hl_room_chain_r8a_123',Date.now())), r8b = legacyToken(round(r8Id,'hl_room_chain_r8b_123',Date.now()+1));
+    restart();
+    await assert.rejects(() => store.createHighlight('user-a', live(r8Id,[r8a,r8b])), e => e.status === 403, 'a multi-round legacy history cannot be proven complete after a restart');
+  }
+
+  // ---- Two real accounts end to end: initiator + partner, client-shaped capture, relay restart before save ----
+  {
+    const proofMod = require('../highlight-proof');
+    const room = 'ROOM01', reqId = 'hl_two_account_scenario_123', t0 = Date.now();
+    proofMod.__testOnly.clearRoomApprovalHistories();
+    const snapshot = [{clientId:'member-a',accountId:'user-a'},{clientId:'member-b',accountId:'user-b'}];
+    // Both participants approved -> relay signs the unanimous room-start proof.
+    const proof = signHighlightRoomStartProof({ room, consentRequestId:'hl_room_two_acct_123', captureRequestId:reqId,
+      initiatorClientId:'member-a', initiatorAccountId:'user-a', mediaId:'got-s3e9', approvedAt:t0, participantSnapshot:snapshot });
+    // Messages from BOTH accounts, each relay-signed because each opted into message inclusion.
+    const mA = makeMessage('two-a','member-a'); mA.segmentIndex = 0;
+    const mB = makeMessage('two-b','member-b'); mB.segmentIndex = 0;
+    // Relay-signed pause/resume from BOTH accounts, exactly as the real client builds them (no consent flag, no room).
+    const pb = (actorId, accountId, name, avatar, eventId, type, at) => {
+      const actor = { kind:'playback-state', eventId, highlightRoom:room, id:actorId, actorAccountId:accountId, name, avatar, highlightConsent:true, sentAt:at };
+      return { type, segmentIndex:0, positionSeconds:2537, sentAt:at, eventId, actorId, actorAccountId:accountId, actorName:name, actorAvatar:avatar, highlightInteractionProof:signHighlightInteraction(actor) };
+    };
+    const rec = makeHighlight(reqId);
+    Object.assign(rec, { captureMode:'ongoing', relationId:'rel-a-b', createdByAccountId:'user-a', highlightRoom:room, roomConsentVersion:1,
+      roomConsentRequestId:'hl_room_two_acct_123', roomConsentProof:proof, roomConsentApprovals:[proof] });
+    rec.messages = [mA, mB];
+    rec.interactionEvents = [];
+    rec.playbackEvents = [pb('member-a','user-a','Alex','🦊','playback_cmd_two_a','pause',Date.now()+9000), pb('member-b','user-b','Maya','🐼','playback_cmd_two_b','resume',Date.now()+10000)];
+    proofMod.__testOnly.clearRoomApprovalHistories();   // relay restarted / another instance handles the save
+    const saved = await store.createHighlight('user-a', rec);
+    assert.strictEqual(saved.shared, true, 'a unanimously approved two-account live capture is saved to Our Story even after a relay restart');
+    const authors = new Set(saved.highlight.data.messages.map(m => m.authorAccountId));
+    assert(authors.has('user-a') && authors.has('user-b'), 'messages from BOTH accounts are in the saved Highlight');
+    assert.strictEqual(saved.highlight.data.playbackEvents.filter(e => e.participantVerified === true).length, 2, 'pause/resume from both accounts are stored and verified');
+    assert.strictEqual(saved.highlight.data.roomConsentProof, undefined, 'the relay approval token is not exposed to viewers');
+    assert(saved.highlight.data.roomConsentVerified === true || saved.highlight.roomConsentVerified === true || saved.highlight.data.roomConsentVersion === 1, 'approval evidence is persisted');
+    assert((await store.listHighlights('user-b','shared')).some(h => h.id === saved.highlight.id), "the partner sees it in Our Story Highlights");
+    assert((await store.listHighlights('user-a','shared')).some(h => h.id === saved.highlight.id), 'the initiator sees it in Our Story Highlights too');
+    assert(!(await store.listHighlights('user-a','personal')).some(h => h.id === saved.highlight.id), 'it is not also (or only) a Personal Highlight');
+
+    // Partner did NOT opt into message inclusion: the client never captures their message, so only the initiator's is saved
+    // - but the capture is still shared and the partner's approval snapshot is honored.
+    proofMod.__testOnly.clearRoomApprovalHistories();
+    const reqId2 = 'hl_two_account_nooptin_123';
+    const proof2 = signHighlightRoomStartProof({ room, consentRequestId:'hl_room_two_acct_456', captureRequestId:reqId2,
+      initiatorClientId:'member-a', initiatorAccountId:'user-a', mediaId:'got-s3e9', approvedAt:t0, participantSnapshot:snapshot });
+    const rec2 = makeHighlight(reqId2);
+    Object.assign(rec2, { captureMode:'ongoing', relationId:'rel-a-b', createdByAccountId:'user-a', highlightRoom:room, roomConsentVersion:1,
+      roomConsentRequestId:'hl_room_two_acct_456', roomConsentProof:proof2, roomConsentApprovals:[proof2] });
+    const only = makeMessage('solo-a','member-a'); only.segmentIndex = 0; rec2.messages = [only]; rec2.interactionEvents = []; rec2.playbackEvents = [];
+    const saved2 = await store.createHighlight('user-a', rec2);
+    assert.strictEqual(saved2.shared, true);
+    assert.deepStrictEqual([...new Set(saved2.highlight.data.messages.map(m => m.authorAccountId))], ['user-a'],
+      "a participant's messages are recorded only when that participant separately opted into message inclusion");
+    // A forged copy of the partner's message (no valid relay proof) is rejected outright, never recorded.
+    const forgedB = makeMessage('forged-b','member-b'); forgedB.segmentIndex = 0; forgedB.highlightProof = 'v1.forged.forged';
+    const rec3 = structuredClone(rec2); rec3.requestId = 'hl_two_account_forged_123'; rec3.messages = [only, forgedB];
+    await assert.rejects(() => store.createHighlight('user-a', rec3), e => e.status === 403, "an unsigned/forged partner message is rejected, not silently recorded");
+  }
 
   const approvedLive = makeApprovedLiveHighlight('hl_live_approved_pair_123');
   const lateGuestMessage = makeMessage('message-late-guest','member-d');

@@ -48,6 +48,13 @@ function getRoomApprovalProofHistory(room, captureRequestId, initiatorAccountId)
   return entry ? entry.proofHashes.slice() : null;
 }
 
+function lastRegisteredApprovalDigest(fields) {
+  pruneRoomApprovalHistories();
+  const entry = roomApprovalHistories.get(roomApprovalHistoryKey(fields));
+  return entry && entry.proofHashes.length ? entry.proofHashes[entry.proofHashes.length - 1] : "";
+}
+const sha256Hex = token => crypto.createHash("sha256").update(token).digest("hex");
+
 // Derive a feature-specific signing key from the server-only Supabase secret.
 // An explicit dedicated key can override it without exposing any secret to clients.
 function signingKey(purpose = "message") {
@@ -150,12 +157,20 @@ function roomStartFields(input) {
     participantClientIds: participantSnapshot.map(item => item.clientId),
     participantAccountIds: unique(participantSnapshot.map(item => item.accountId))
   };
+  // Optional, signed link to the previous approval round of the same capture
+  // ("" = first round, or the relay had no memory of earlier rounds, e.g.
+  // after a restart). Absent on tokens issued before this field existed, so
+  // their canonical body (and signature) is unchanged.
+  if (typeof input?.previousDigest === "string" && /^([0-9a-f]{64})?$/.test(input.previousDigest)) {
+    fields.previousDigest = input.previousDigest;
+  }
   return fields;
 }
 function signHighlightRoomStartProof(input) {
   const key = signingKey("room-start");
   if (!key) return null;
-  const fields = roomStartFields(input);
+  const base = roomStartFields({ ...input, previousDigest: undefined });
+  const fields = roomStartFields({ ...input, previousDigest: lastRegisteredApprovalDigest(base) });
   if (!fields.room || !fields.consentRequestId || !/^hl_[A-Za-z0-9_-]{8,96}$/.test(fields.captureRequestId) ||
       !fields.initiatorClientId || !fields.mediaId || !fields.approvedAt ||
       !fields.participantClientIds.includes(fields.initiatorClientId) ||
@@ -185,5 +200,46 @@ function verifyHighlightRoomStartProof(proof) {
   return a.length === b.length && crypto.timingSafeEqual(a, b) ? fields : null;
 }
 
-module.exports = { signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction,
+// Stateless proof that a submitted approval history is the unbroken ordered
+// chain of relay-signed rounds. Every token must verify; each token's signed
+// previousDigest must equal the digest of the token before it; the first round
+// must start the chain. Relay memory is an additional check when it has
+// data: whatever it registered must appear in the submitted chain as one
+// contiguous run (so a restart or another instance that only saw some rounds
+// never fails a genuine capture, while truncating a registered history does).
+// Tokens issued before chaining existed (no previousDigest) are only accepted
+// as a single round, or when relay memory matches the submitted history exactly.
+function verifyRoomApprovalChain(tokens, registered = null) {
+  const fail = reason => ({ ok:false, reason });
+  if (!Array.isArray(tokens) || !tokens.length || tokens.length > 32) return fail("The live Highlight has invalid room approval history.");
+  const digests = tokens.map(sha256Hex);
+  let legacy = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const fields = verifyHighlightRoomStartProof(tokens[i]);
+    if (!fields) return fail("A live Highlight contains an invalid or mismatched unanimous room approval.");
+    const linked = Object.prototype.hasOwnProperty.call(fields, "previousDigest");
+    if (!linked) { legacy++; continue; }
+    if (i === 0 && fields.previousDigest !== "") return fail("The live Highlight approval history does not start at its first approval.");
+    if (i > 0 && fields.previousDigest !== "" && fields.previousDigest !== digests[i - 1]) {
+      return fail("The live Highlight approval history is out of order or has a missing round.");
+    }
+  }
+  if (Array.isArray(registered)) {
+    const n = registered.length;
+    let contained = false;
+    for (let start = 0; !contained && start + n <= digests.length; start++) {
+      contained = registered.every((digest, offset) => digests[start + offset] === digest);
+    }
+    if (!contained) return fail("The live Highlight approval history is incomplete or does not match the relay's record.");
+    if (legacy && n !== digests.length) return fail("The live Highlight approval history is incomplete or does not match the relay's record.");
+  } else if (legacy && tokens.length > 1) {
+    return fail("The live Highlight approval history cannot be verified after a relay restart.");
+  }
+  return { ok:true };
+}
+
+// Test-only: simulates a relay restart / a different instance (empty memory).
+const __testOnly = { clearRoomApprovalHistories: () => roomApprovalHistories.clear() };
+
+module.exports = { __testOnly, verifyRoomApprovalChain, signHighlightMessage, verifyHighlightMessage, signHighlightInteraction, verifyHighlightInteraction,
   signHighlightRoomStartProof, verifyHighlightRoomStartProof, getRoomApprovalProofHistory };

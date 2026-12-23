@@ -28,7 +28,7 @@ function scoreFor(q, name, isSlug) {
   }
   return s;
 }
-function keyFor(q) { return JSON.stringify([q.title || q.canonicalTitle || "", q.type || "", q.year ?? null, q.season ?? null, q.episode ?? null, q.provider || "", q.providerId || "", q.episodeId || "", q.numberingSystem || "", q.absoluteEpisode ?? null]); }
+function keyFor(q) { return JSON.stringify([q.title || q.canonicalTitle || "", q.type || "", q.year ?? null, q.season ?? null, q.episode ?? null, q.provider || "", q.providerId || "", q.episodeId || "", q.numberingSystem || "", q.absoluteEpisode ?? null, q.shows || ""]); }
 
 async function tmdb(path) {
   const hit=requestCache.get(path);
@@ -153,6 +153,43 @@ function exactYearMatch(row, yearHint, dateFields) {
   return year === Number(yearHint);
 }
 
+
+// Episode-title pages: the page title is only the episode's name ("Valar
+// Morghulis"), so a title search for a show finds nothing. The series may still
+// be named by the URL slug or other page candidates, but a name alone is never
+// proof. A show is accepted only when ALL hold: (1) exactly one TMDB show has
+// that exact name (and year, when known); (2) that show has the page's
+// season/episode; (3) TMDB's name for that episode equals the page's episode
+// title. Season/episode numbers or an episode name on their own never match.
+async function resolveShowFromEpisodeTitle({ episodeTitle, showCandidates, yearHint, season, episode }) {
+  const episodeKey = normTitle(cleanQuery(episodeTitle));
+  if (!episodeKey || episodeKey.length < 3) return null;
+  for (const q of showCandidates) {
+    if (!q || normTitle(q) === episodeKey) continue;
+    const tvData = await tmdb(`/search/tv?query=${encodeURIComponent(q)}&include_adult=false&language=en-US&page=1`);
+    const rows = (tvData?.results || []).filter(row =>
+      exactNameMatch(row, q, ['name', 'original_name']) && exactYearMatch(row, yearHint, ['first_air_date']));
+    if (rows.length !== 1) continue;
+    const ep = await tmdb(`/tv/${rows[0].id}/season/${season}/episode/${episode}?language=en-US`);
+    const name = clean(ep?.name || '');
+    if (ep?.id != null && name && !/^episode(?:\s*\d+)?$/i.test(name) && normTitle(name) === episodeKey) {
+      return { row: rows[0], showName: q, episode: ep };
+    }
+  }
+  return null;
+}
+function episodeShowCandidates(meta, primaryKey) {
+  const seen = new Set([primaryKey]); const out = [];
+  const add = value => {
+    const q = cleanQuery(value); const k = normTitle(q);
+    if (!q || q.length < 3 || !k || seen.has(k) || /^(?:episode(?:\s*\d+)?|watch|video|player|stream|untitled)$/i.test(q)) return;
+    seen.add(k); out.push(q);
+  };
+  slugQueries(meta.pathname).forEach(add);
+  (Array.isArray(meta.titleCandidates) ? meta.titleCandidates : []).slice(0, 4).forEach(add);
+  return out.slice(0, 3);
+}
+
 async function resolveUncached(input = {}) {
   const meta = input.meta || {};
   const provisional = input.provisional || {};
@@ -167,7 +204,7 @@ async function resolveUncached(input = {}) {
   if (knownProvider && knownProvider !== "tmdb") return null;
   if (!queries.length && !(knownProvider === "tmdb" && /^[1-9]\d*$/.test(knownProviderId))) return null;
   let rawTitle = queries[0] || "";
-  const key = keyFor({ title: queries.join("|"), type: provisional.contentType || meta.contentType, year: yearHint, season: sHint, episode: eHint, provider:knownProvider, providerId:knownProviderId, episodeId:meta.episodeMetadataId || provisional.episodeMetadataId, numberingSystem:meta.episodeNumberingSystem || provisional.episodeNumberingSystem, absoluteEpisode:meta.absoluteEpisodeNumber || provisional.absoluteEpisodeNumber });
+  const key = keyFor({ title: queries.join("|"), type: provisional.contentType || meta.contentType, year: yearHint, season: sHint, episode: eHint, provider:knownProvider, providerId:knownProviderId, episodeId:meta.episodeMetadataId || provisional.episodeMetadataId, numberingSystem:meta.episodeNumberingSystem || provisional.episodeNumberingSystem, absoluteEpisode:meta.absoluteEpisodeNumber || provisional.absoluteEpisodeNumber , shows: episodeShowCandidates(meta, normTitle(queries[0] || "")).join("|") });
   const hit = cache.get(key); if (hit && Date.now() - hit.at < CACHE_MS) return hit.value;
 
   // When the classifier had no title to work with (identity only in slug /
@@ -235,6 +272,21 @@ async function resolveUncached(input = {}) {
     }
     if (selected && contentType) { rawTitle = q; break; }
   }
+  let preloadedEpisode = null;
+  if ((!selected || !contentType) && seasonHintValid && episodeHintValid && preferred !== 'movie') {
+    const verified = await resolveShowFromEpisodeTitle({
+      episodeTitle: provisional.episodeTitle || rawTitle, yearHint, season: Number(sHint), episode: Number(eHint),
+      showCandidates: episodeShowCandidates(meta, normTitle(rawTitle))
+    });
+    if (verified) {
+      selected = verified.row; contentType = wantsAnime ? 'anime' : 'series';
+      rawTitle = verified.showName; preloadedEpisode = verified.episode;
+    } else {
+      // Unresolved stays unresolved (no guessed identity); remember the miss briefly so a
+      // retrying client does not make the relay repeat up to ~7 TMDB calls every time.
+      cache.set(key, { at: Date.now() - CACHE_MS + 5 * 60 * 1000, value: null });
+    }
+  }
   if (!selected || !contentType) return null;
 
   let details = preloadedDetails || null;
@@ -274,7 +326,7 @@ async function resolveUncached(input = {}) {
     const sNum = seasonHintValid ? Number(sHint) : null;
     const eNum = episodeHintValid ? Number(eHint) : null;
     if (sNum != null && eNum != null) {
-      const ep = await tmdb(`/tv/${selected.id}/season/${sNum}/episode/${eNum}?language=en-US`);
+      const ep = preloadedEpisode || await tmdb(`/tv/${selected.id}/season/${sNum}/episode/${eNum}?language=en-US`);
       const epName = clean(ep?.name || "");
       // A provider episode id is stronger than episode title + coordinates.
       if (ep?.id != null) episodeMetadataId=String(ep.id);

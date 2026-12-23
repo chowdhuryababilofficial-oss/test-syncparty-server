@@ -55,11 +55,10 @@ const base = {
   messages:[message], playbackEvents:[playbackEvent], interactionEvents:[interactionEvent]
 };
 
-assert.throws(
-  () => store.normalizeHighlightRecord(structuredClone(base)),
-  /Playback state event 1 is invalid or outside its saved segment/,
-  'relay rejects signed remote playback evidence if the client leaves the segment at its last local sample'
-);
+const uncorrected = store.normalizeHighlightRecord(structuredClone(base));
+assert.equal(uncorrected.messages.length,1,'the valid message is kept when optional remote events fall outside the saved segment');
+assert.equal(uncorrected.playbackEvents.length,0,'an out-of-range remote pause is dropped, not stored');
+assert.equal(uncorrected.interactionEvents.length,0,'an out-of-range remote seek is dropped, not stored');
 const corrected = structuredClone(base);
 corrected.segments[0].endSeconds = 2710;
 const normalized = store.normalizeHighlightRecord(corrected);
@@ -69,4 +68,4 @@ assert.equal(normalized.interactionEvents[0].positionSeconds,2710,'signed remote
 assert.equal(normalized.messages[0].segmentIndex,0,'message segment assignment remains unchanged');
 assert.equal(normalized.playbackEvents[0].segmentIndex,0,'playback event segment assignment remains unchanged');
 assert.equal(normalized.interactionEvents[0].segmentIndex,0,'interaction event segment assignment remains unchanged');
-console.log('Highlight playback range integration: PASS (strict rejection reproduced, corrected continuous range accepted, relay-signed remote playback and seek evidence preserved)');
+console.log('Highlight playback range integration: PASS (out-of-range optional events dropped without losing messages, corrected continuous range accepted, relay-signed remote playback and seek evidence preserved)');

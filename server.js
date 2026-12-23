@@ -490,6 +490,22 @@ const httpServer = http.createServer(async (req, res) => {
     // validation/consent failures retain their explicit 4xx status.
     if (httpStatus === 503) { json(res,503,{ok:false,error:e.message,retryable:true,requestId:req.spRequestId}); return; }
     if (httpStatus === 409) { json(res,409,{ok:false,error:'This Scrapbook change is no longer possible; refresh and try again.',requestId:req.spRequestId}); return; }
+    // Highlight store validation/consent failures are deliberate, client-safe
+    // 4xx errors (explicit status + purpose-written message). Previously every
+    // one of them was flattened into a generic 500, so the extension could not
+    // tell a permanent rejection from an outage and retried it forever.
+    // Scoped to the Highlight routes and to updated extensions (they send
+    // X-SyncParty-Highlight-Errors: 2); older builds keep the previous 500
+    // behavior because they would silently convert a rejected capture into a
+    // Personal one. Database-originated errors (SQLSTATE / PostgREST details)
+    // never reach this branch and stay a generic 500.
+    const isHighlightRoute = String(req.url||'').split('?')[0].startsWith('/api/scrapbook/highlights');
+    const dbOriginated = !!(e && (e.details || e.hint || (typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code))));
+    const clientUnderstands4xx = String(req.headers?.['x-syncparty-highlight-errors']||'') === '2';
+    if (isHighlightRoute && clientUnderstands4xx && httpStatus >= 400 && httpStatus < 500 && !dbOriginated && e instanceof Error) {
+      json(res,httpStatus,{ok:false,error:String(e.message||'The Highlight was rejected.').slice(0,240),permanent:true,requestId:req.spRequestId});
+      return;
+    }
     const message = process.env.NODE_ENV === 'production' ? 'SyncParty server error.' : (e?.message || 'SyncParty server error.');
     json(res,500,{ok:false,error:message,requestId:req.spRequestId});
   }

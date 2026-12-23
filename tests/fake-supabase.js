@@ -81,7 +81,15 @@ class Query {
     this._limit = null;
   }
   select() { if (this.op === 'select') this.op = 'select'; return this; }
-  eq(col, val) { this.filters.push(r => equalValue(r[col],val)); return this; }
+  eq(col, val) {
+    // Real PostgREST cannot compare a jsonb column with JSON text in a URL filter
+    // (Postgres 22P02 "invalid input syntax for type json"). Mirror that so a
+    // regression is caught offline instead of only in production.
+    if ((col === 'entry' || col === 'data') && typeof val === 'string') {
+      throw Object.assign(new Error('invalid input syntax for type json'), { code:'22P02', details:'Token is invalid.' });
+    }
+    this.filters.push(r => equalValue(r[col],val)); return this;
+  }
   neq(col, val) { this.filters.push(r => !equalValue(r[col],val)); return this; }
   gt(col, val) { this.filters.push(r => String(r[col] ?? '') > String(val)); return this; }
   lt(col, val) { this.filters.push(r => r[col] != null && Number(r[col]) < Number(val)); return this; }

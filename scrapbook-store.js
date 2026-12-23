@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const { getSupabaseAdmin } = require("./supabase");
 const { publicUser } = require("./auth-store");
-const { verifyHighlightMessage, verifyHighlightInteraction, verifyHighlightRoomStartProof, getRoomApprovalProofHistory } = require("./highlight-proof");
+const { verifyHighlightMessage, verifyHighlightInteraction, verifyHighlightRoomStartProof, getRoomApprovalProofHistory, verifyRoomApprovalChain } = require("./highlight-proof");
 
 function id(prefix = "id") {
   return `${prefix}_${crypto.randomBytes(9).toString("hex")}`;
@@ -888,7 +888,12 @@ function normalizeHighlightRecord(input) {
   });
   const eventsInput = Array.isArray(input.playbackEvents) ? input.playbackEvents : [];
   if (eventsInput.length > HIGHLIGHT_MAX_PLAYBACK_EVENTS) throw Object.assign(new Error(`A Highlight cannot contain more than ${HIGHLIGHT_MAX_PLAYBACK_EVENTS} playback state events.`), { status: 413 });
-  const playbackEvents = eventsInput.map((event, index) => {
+  // Playback/interaction events are optional replay decoration. An event that
+  // fails verification is dropped on its own; it never invalidates the
+  // otherwise valid messages (and is never stored, so proof checks are not
+  // weakened). The count caps above still reject abusive payloads outright.
+  let droppedPlaybackEvents = 0;
+  const playbackEvents = eventsInput.flatMap((event, index) => {
     const type = event?.type === "pause" || event?.type === "resume" ? event.type : null;
     const segmentIndex = Number.isInteger(event?.segmentIndex) && event.segmentIndex >= 0 ? event.segmentIndex : null;
     const positionSeconds = highlightNumber(event?.positionSeconds);
@@ -899,18 +904,22 @@ function normalizeHighlightRecord(input) {
     const actorAvatar = highlightText(event?.actorAvatar,8) || null;
     const eventId = highlightText(event?.eventId,128);
     const segment = segmentIndex == null ? null : segments[segmentIndex];
+    // The relay only issues this proof while the participant's own message
+    // consent is on, and the HMAC covers highlightConsent:true. So a valid
+    // proof IS the consent evidence; the client-supplied flag is never trusted
+    // (and clients do not need to send it).
     const playbackProofInput = {
       kind:"playback-state",eventId,highlightRoom:captureRoom,id:actorId,
       actorAccountId,name:actorName || "A viewer",avatar:actorAvatar,
-      highlightConsent:event?.highlightConsent === true,sentAt
+      highlightConsent:true,sentAt
     };
-    const participantVerified = event?.highlightConsent === true &&
-      verifyHighlightInteraction(playbackProofInput,event?.highlightInteractionProof);
+    const participantVerified = verifyHighlightInteraction(playbackProofInput,event?.highlightInteractionProof);
     const relayProofValid = !eventId.startsWith("playback_") || participantVerified;
     if (!type || !segment || positionSeconds == null || sentAt <= 0 || positionSeconds < segment.startSeconds - 3 || positionSeconds > segment.endSeconds + 3 || !relayProofValid) {
-      throw Object.assign(new Error(`Playback state event ${index + 1} is invalid or outside its saved segment.`), { status: 400 });
+      droppedPlaybackEvents++;
+      return [];
     }
-    return {
+    return [{
       type, segmentIndex, positionSeconds, sentAt,
       actorId:actorId || null,
       actorAccountId,
@@ -919,12 +928,13 @@ function normalizeHighlightRecord(input) {
       // A legacy/unprefixed event may still be rendered for compatibility,
       // but it is not participant evidence unless its relay signature verifies.
       participantVerified
-    };
+    }];
   }).sort((a, b) => a.sentAt - b.sentAt);
   const interactionInput = Array.isArray(input.interactionEvents) ? input.interactionEvents : [];
   if (interactionInput.length > HIGHLIGHT_MAX_INTERACTION_EVENTS) throw Object.assign(new Error(`A Highlight cannot contain more than ${HIGHLIGHT_MAX_INTERACTION_EVENTS} interaction events.`), { status: 413 });
   const messageIds = new Set(messages.map(message => message.messageId));
-  const interactionEvents = interactionInput.map((event, index) => {
+  let droppedInteractionEvents = 0;
+  const interactionEvents = interactionInput.flatMap((event, index) => {
     const type = ["quick-reaction", "message-reaction", "typing-start", "typing-stop", "seek"].includes(event?.type) ? event.type : null;
     const eventId = highlightText(event?.eventId, 128);
     const actorId = highlightText(event?.actorId, 128);
@@ -951,17 +961,17 @@ function normalizeHighlightRecord(input) {
         positionSeconds < segment.startSeconds - 3 || positionSeconds > segment.endSeconds + 3 ||
         proofInput.highlightRoom !== captureRoom || !proofInput.highlightConsent ||
         !verifyHighlightInteraction(proofInput, event?.highlightInteractionProof)) {
-      throw Object.assign(new Error(`Interaction event ${index + 1} has no valid relay-issued consent proof or playback position.`), { status: 403 });
+      droppedInteractionEvents++; return [];
     }
-    if (type === "quick-reaction" && !proofInput.emoji) throw Object.assign(new Error(`Quick reaction event ${index + 1} has no emoji.`), { status: 400 });
+    if (type === "quick-reaction" && !proofInput.emoji) { droppedInteractionEvents++; return []; }
     if (type === "message-reaction" && (!proofInput.messageId || !messageIds.has(proofInput.messageId) || !["add", "remove"].includes(proofInput.action) || !proofInput.emoji)) {
-      throw Object.assign(new Error(`Message reaction event ${index + 1} is invalid.`), { status: 400 });
+      droppedInteractionEvents++; return [];
     }
     if (type === "seek" && (proofInput.fromSeconds == null || proofInput.toSeconds == null ||
         Math.abs(proofInput.toSeconds - proofInput.fromSeconds) < 0.25 || Math.abs(positionSeconds - proofInput.toSeconds) > 0.25)) {
-      throw Object.assign(new Error(`Seek event ${index + 1} is invalid.`), { status: 400 });
+      droppedInteractionEvents++; return [];
     }
-    return {
+    return [{
       eventId, type, actorId, actorAccountId:proofInput.actorAccountId, actorName,
       actorAvatar:proofInput.avatar || null,
       sentAt, positionSeconds, segmentIndex, highlightConsent:true,
@@ -969,7 +979,7 @@ function normalizeHighlightRecord(input) {
       fromSeconds:proofInput.fromSeconds ?? null, toSeconds:proofInput.toSeconds ?? null,
       highlightRoom:proofInput.highlightRoom,
       highlightInteractionProof:String(event.highlightInteractionProof)
-    };
+    }];
   }).sort((a, b) => a.sentAt - b.sentAt);
   const createdAt = Math.max(0, Number(input.createdAt) || now());
   return {
@@ -1037,14 +1047,11 @@ function verifyLiveHighlightConsent(ownerId, input, record) {
     denied("The latest live Highlight approval is missing from its approval history.");
   }
   // Do not trust the client to tell us how many start/resume rounds occurred.
-  // Match the submitted sequence against the relay's own ordered proof hashes.
-  // If the relay restarted or the sequence was truncated, fail closed.
-  const registeredHistory = getRoomApprovalProofHistory(record.highlightRoom, record.requestId, ownerId);
-  const submittedHashes = approvals.map(token => crypto.createHash("sha256").update(token).digest("hex"));
-  if (!registeredHistory || registeredHistory.length !== submittedHashes.length ||
-      registeredHistory.some((digest,index) => digest !== submittedHashes[index])) {
-    denied("The live Highlight approval history is incomplete or does not match the relay's record.");
-  }
+  // The submitted rounds must form the unbroken signed chain (verified
+  // statelessly, so relay restarts and other instances are fine); relay
+  // memory, when present, must match it. A truncated history fails closed.
+  const chain = verifyRoomApprovalChain(approvals, getRoomApprovalProofHistory(record.highlightRoom, record.requestId, ownerId));
+  if (!chain.ok) denied(chain.reason);
   const verified = [];
   const clientAccounts = new Map();
   for (const token of approvals) {
@@ -2161,9 +2168,16 @@ async function ensureSharedMemory(chapterId, entry, sourceKey) {
   }
   if (mem) {
     const patch = identityPatch({ ...entry, sourceKey }, mem.entry || null);
+    if (entry.metadataId && entry.metadataProvider && mem.entry?.identity_unverified) patch.identity_unverified = false;
     return q(sbx().from("shared_memories").update({ entry: { ...(mem.entry || {}), ...patch }, completed_at: mem.completed_at ?? patch.completed_at ?? null, last_watched_at: Math.max(Number(mem.last_watched_at || 0), t), updated_at: t }).eq("id", mem.id).select("*").maybeSingle());
   }
   const patch = identityPatch({ ...entry, sourceKey }, null);
+  // A series episode with coordinates but no provider identity was never
+  // verified as that show (the title may only be the episode's name). It is
+  // never merged by guessing (sameEpisodeIdentity requires a provider id);
+  // it is labelled so reconciliation/repair can find it and re-key it safely
+  // once an authoritative identity is available.
+  if (hasSharedCoordinates && !(entry.metadataId && entry.metadataProvider) && ["series","anime"].includes(String(entry.contentType||entry.kind||"").toLowerCase())) patch.identity_unverified = true;
   const row = { id: id("mem"), chapter_id: chapterId, source_key: sourceKey, journey_key: jk, journey_version: gen, entry: patch, together_sec: 0, session_count: 0, first_watched_at: patch.first_watched_at || t, last_watched_at: t, completed_at: patch.completed_at ?? null, legacy: false, created_at: t, updated_at: t };
   const { data, error } = await sbx().from("shared_memories").insert(row).select("*").maybeSingle();
   if (error) { if (error.code === "23505") return find(); throw error; }
@@ -3363,7 +3377,15 @@ async function recoverArtwork(userId, {recordId,scope}={}) {
     if(!Object.keys(patch).length)return {ok:true,complete:false};
     let updated;
     if(shared){
-      updated=await q(sbx().from(table).update({entry:{...row.entry,...patch}}).eq('id',row.id).eq('entry',JSON.stringify(row.entry)).select('id'));
+      // Compare-and-set on the row's own version (updated_at), never on the
+      // jsonb document: filtering a jsonb column with JSON text breaks the
+      // PostgREST query (Postgres 22P02) as soon as the entry contains a
+      // URL, which every artwork-bearing memory does. Every other shared
+      // writer bumps updated_at, so a concurrent change still loses the CAS
+      // and the loop re-reads and retries.
+      let cas=sbx().from(table).update({entry:{...row.entry,...patch},updated_at:Math.max(now(),Number(row.updated_at||0)+1)}).eq('id',row.id);
+      cas=row.updated_at==null?cas.is('updated_at',null):cas.eq('updated_at',row.updated_at);
+      updated=await q(cas.select('id'));
     }else{
       let change=sbx().from(table).update(patch).eq('id',row.id).eq('user_id',String(userId));
       for(const field of Object.keys(patch))change=row[field]==null?change.is(field,null):change.eq(field,row[field]);

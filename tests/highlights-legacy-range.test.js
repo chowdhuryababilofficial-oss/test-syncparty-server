@@ -28,8 +28,10 @@ const input={requestId:'hl_legacy_range_relay_12345678',title:'',note:'',created
   messages:[message],playbackEvents:[{type:'pause',eventId:'pause-event-1',actorId:'member-a',actorAccountId:'user-a',actorName:'Alex',
     actorAvatar:'🙂',segmentIndex:0,positionSeconds:1100,sentAt:at+1000}],interactionEvents:[seek]};
 
-assert.throws(()=>store.normalizeHighlightRecord(input),/Playback state event 1 is invalid or outside its saved segment/,
-  'real relay validator rejects the legacy short segment before persistence');
+const shortRange=store.normalizeHighlightRecord(input);
+assert.equal(shortRange.messages.length,1,'the valid message survives a legacy short segment');
+assert.equal(shortRange.playbackEvents.length,0,'the out-of-range optional playback event is dropped, not stored');
+assert.equal(shortRange.interactionEvents.length,0,'the out-of-range optional seek event is dropped, not stored');
 const corrected={...input,segments:input.segments.map(segment=>({...segment,endSeconds:1180}))};
 const normalized=store.normalizeHighlightRecord(corrected);
 assert.equal(normalized.segments[0].endSeconds,1180,'corrected segment includes the remote seek origin');
@@ -40,4 +42,4 @@ assert.equal(normalized.interactionEvents.length,1,'signed seek event remains in
 assert.equal(normalized.interactionEvents[0].fromSeconds,1180,'signed seek origin is preserved');
 assert.equal(normalized.interactionEvents[0].toSeconds,1100,'signed seek target is preserved');
 assert.equal(normalized.interactionEvents[0].highlightInteractionProof,seek.highlightInteractionProof,'relay-issued proof is byte-for-byte unchanged');
-console.log('Relay legacy range regression: PASS (original short range rejected; repaired payload accepted with original signed message, playback event, and seek proof intact)');
+console.log('Relay legacy range regression: PASS (original short range keeps messages and drops only the out-of-range events; repaired payload accepted with original signed message, playback event, and seek proof intact)');
